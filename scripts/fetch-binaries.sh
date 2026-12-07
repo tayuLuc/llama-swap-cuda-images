@@ -36,14 +36,26 @@ turboquant|llama\.cpp.*turboquant.*amd64\.tar\.gz$|llama-server
 prism|llama\.cpp.*prism.*amd64\.tar\.gz$|llama-server
 atomic|llama\.cpp.*atomic.*amd64\.tar\.gz$|llama-server
 imp|imp-cuda13\.4-imp-[a-z]+-amd64\.tar\.gz$|imp-server
-infernix|infernix-cuda-13\.[0-9]+-infernix-(stable|nightly)-amd64\.tar\.gz$|infernix infernix-serve|tayuLuc/yet-another-llama.cpp-cuda-fork
+infernix|infernix-cuda-13\.[0-9]+-infernix-stable-amd64\.tar\.gz$@infernix-cuda-13\.[0-9]+-infernix-nightly-amd64\.tar\.gz$|infernix infernix-serve
 basalt|basalt.*\.tar\.gz$|bin/basalt bin/basalt-vision|jesdga95/basalt|1|requirements.txt|builder
 unsloth|app-.*linux-x64-cuda13-newer\.tar\.gz$|llama-server|unslothai/llama.cpp|1'
 
 # Cross lanes (field 4) carry their asset regex as a third @segment, so the
 # selector filters their release list by the SAME regex the fetcher downloads
 # by (one source of truth; the global cross pattern stays the default).
-NAMES=$(printf '%s\n' "$BACKENDS" | awk -F'|' '{ if ($4 != "") print $1"@"$4"@"$2; else print $1 }')
+# A lane whose asset name embeds the mode (infernix: -stable-/-nightly- in the
+# tarball name) carries the two patterns separated by '@' - the selector's own
+# lane separator (select-releases.sh splits name@repo@pattern on the FIRST two
+# '@'s). A '|' in a pattern would split the table row itself: the table field
+# separator is '|', and an alternation in field 2 silently shifts every field
+# right of it (measured 07.12, run 47731021948: 'stable|nightly' made the
+# builder repo land in field 3 - the fetcher asked the AUTHOR repo,
+# Wallawalla47/Infernix ships windows zips only, 404 Not Found).
+# Lanes whose field 4 IS SRC_REPO (infernix) stay plain: the selector's SRC
+# path resolves their tags from the builder repo by tag prefix (stable =
+# newest <lane>-<sha>, nightly = <lane>-nightly-<sha>), and the field-4
+# repo equals SRC_REPO, so the fetcher lands there without the @spec.
+NAMES=$(printf '%s\n' "$BACKENDS" | awk -F'|' '{ if ($4 != "" && $4 != SRC) print $1"@"$4"@"$2; else print $1 }' SRC="$SRC_REPO")
 
 # Single source of truth for the lane list: the workflow's tags step asks this
 # script instead of keeping its own copy (a repo rename edited one list and the
@@ -131,6 +143,15 @@ while IFS=' ' read -r name tag; do
 
   row=$(printf '%s\n' "$BACKENDS" | grep "^${lane}|" || true)
   pattern=$(printf '%s' "$row" | cut -d'|' -f2)
+  # Mode-qualified asset pattern ('@' pair, see the table comment): the first
+  # half is the stable asset, the second the nightly one.
+  case "$pattern" in
+    *@*)
+      case "$MODE" in
+        stable)  pattern="${pattern%%@*}" ;;
+        nightly) pattern="${pattern#*@}" ;;
+      esac ;;
+  esac
   want_bins=$(printf '%s' "$row" | cut -d'|' -f3)
   lane_repo=$(printf '%s' "$row" | cut -d'|' -f4)
   strip=$(printf '%s' "$row" | cut -d'|' -f5)
@@ -144,8 +165,16 @@ while IFS=' ' read -r name tag; do
     lane_repo="$SRC_REPO"
   fi
 
+  # first(...) // empty, NOT 'jq | head -1': on a wide release list jq writes
+  # its output in one flush, head exits after the first line and closes the
+  # pipe, jq dies of SIGPIPE (141), pipefail kills this script mid-lane with
+  # zero output - measured by the reviewer on macOS bash 3.2 (0/20 deaths at
+  # 19 KB payload, 8/20 at 20 KB, 20/20 from 22 KB) and the stable PR leg of
+  # run 47746097604 died rc 141 right after '-> infernix:' (pre-existing
+  # pattern, blame 2085813; the fix is semantic-preserving: 0 matches ->
+  # empty, many -> first).
   url=$(rels_for "$lane_repo" | jq -r --arg t "$tag" --arg p "$pattern" \
-    '.[] | select(.tag_name==$t) | .assets[] | select(.name|test($p)) | .browser_download_url' | head -1)
+    'first(.[] | select(.tag_name==$t) | .assets[] | select(.name|test($p)) | .browser_download_url) // empty')
 
   if [ -z "$url" ]; then
     echo "!! No matching asset for $lane at tag=$tag ($lane_repo)" >&2
