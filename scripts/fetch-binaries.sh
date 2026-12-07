@@ -165,8 +165,16 @@ while IFS=' ' read -r name tag; do
     lane_repo="$SRC_REPO"
   fi
 
+  # first(...) // empty, NOT 'jq | head -1': on a wide release list jq writes
+  # its output in one flush, head exits after the first line and closes the
+  # pipe, jq dies of SIGPIPE (141), pipefail kills this script mid-lane with
+  # zero output - measured by the reviewer on macOS bash 3.2 (0/20 deaths at
+  # 19 KB payload, 8/20 at 20 KB, 20/20 from 22 KB) and the stable PR leg of
+  # run 47746097604 died rc 141 right after '-> infernix:' (pre-existing
+  # pattern, blame 2085813; the fix is semantic-preserving: 0 matches ->
+  # empty, many -> first).
   url=$(rels_for "$lane_repo" | jq -r --arg t "$tag" --arg p "$pattern" \
-    '.[] | select(.tag_name==$t) | .assets[] | select(.name|test($p)) | .browser_download_url' | head -1)
+    'first(.[] | select(.tag_name==$t) | .assets[] | select(.name|test($p)) | .browser_download_url) // empty')
 
   if [ -z "$url" ]; then
     echo "!! No matching asset for $lane at tag=$tag ($lane_repo)" >&2
