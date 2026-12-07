@@ -151,15 +151,14 @@ jobs:
           build-args: |
             BUILD_MODE=${{ steps.mode.outputs.mode }}
             SEL_FINGERPRINT=${{ steps.tags.outputs.fingerprint }}
-            # The fetcher RUN layer has no env by design, so it never sees the
-            # GITHUB_TOKEN the workflow exports to its own steps (measured 07.12:
-            # dispatch 47729490315 died on the fetcher, 'no token: unauthenticated
-            # API allows 60 requests/hour', rate limit for 3.42.157.49). The token
-            # is a short-lived per-run credential; a GHA cache volume is keyed by
-            # the gha scope and reused across runs (cache-from/cache-to: type=gha
-            # below), so the cache would keep serving fetches as a stale token
-            # aged out - exactly the class of bug SEL_FINGERPRINT keys against.
-            # The cache already dies whenever the selection moves.
+            # The fetch RUN layer has no env, so it never sees the GITHUB_TOKEN the
+            # workflow exports to its own steps (measured 07.12: dispatch
+            # 47729490315 died 'no token: unauthenticated API allows 60
+            # requests/hour', rate limit for the runner IP 3.42.157.49). The
+            # multi-line comment INSIDE build-args is a measured defect class
+            # (run 47729783614): the action splits the block by lines, each
+            # '#'-starting line became its own --build-arg '#', docker build
+            # failed 'unknown shorthand flag: -'. One line = KEY=value only.
             GITHUB_TOKEN=${{ github.token }}
             CUDA_TAG=13.4.2-cudnn-runtime-ubuntu26.04@sha256:44d81ee374c0c00192935010483c5f5fadf47941fe09ead0f0ad48d5c09cc611
           tags: |
