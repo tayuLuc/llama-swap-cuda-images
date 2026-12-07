@@ -127,7 +127,7 @@ COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/imp /opt/llama/imp
 # the old path keeps existing slots launching through the loader; a raw
 # exec of libexec/imp-server would die on the bundled glibc (the loader is
 # the contract, not a wrapper).
-RUN ln -sf /opt/llama/imp/bin/imp-server /opt/llama/imp/imp-server
+RUN mkdir -p /opt/llama/imp && ln -sf /opt/llama/imp/bin/imp-server /opt/llama/imp/imp-server
 # Infernix: NInfer-lineage engine (Dense8/NVFP4 reader), not a llama.cpp fork.
 # ffmpeg/curl shared libs installed above; libcudart comes from the CUDA base.
 COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/infernix /opt/llama/infernix
