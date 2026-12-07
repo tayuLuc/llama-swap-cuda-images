@@ -111,7 +111,14 @@ COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/vanilla /opt/llama/vani
 COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/turboquant /opt/llama/turboquant
 COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/prism /opt/llama/prism
 COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/atomic /opt/llama/atomic
-# imp is a separate engine, not a llama.cpp fork: imp-server/imp-cli, CUDA 13.4.
+# imp is a separate engine, not a llama.cpp fork: the author's own prebuilt
+# release (kekzl/imp, v-tags), packed with its own runtime: bin/ shell loaders
+# (#!/bin/sh) that exec lib/ld-linux-x86-64.so.2 --library-path lib against
+# libexec/imp-*, so the engine resolves its bundled glibc/libcurl/cuBLASLt and
+# the apt ones above are not its route. strip=1 in fetch-binaries.sh flattens
+# the versioned top dir. The self-build lane died with its source: it cloned
+# tayuLuc/imp, a fork of kekzl/imp, deleted between 09.10 and 07.12 (gh api
+# 404) - the next lane rebuild would have failed at git clone.
 # libcudart.so.13 already exists in the 13.x base, so no CUDA asset is needed.
 COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/imp /opt/llama/imp
 # Infernix: NInfer-lineage engine (Dense8/NVFP4 reader), not a llama.cpp fork.
@@ -242,6 +249,31 @@ RUN set -eux; \
             exit 1; \
         fi; \
         echo "unsloth ABI gate ok (x86-64 e_machine asserted)"; \
+    fi
+
+# imp ABI gate (same doctrine as basalt/unsloth, one addition: the author's
+# prebuilt resolves its libraries through its OWN loader - bin/imp-server execs
+# lib/ld-linux-x86-64.so.2 --library-path lib against libexec/imp-server - so
+# ldd must run through that same loader, not the base image's: the plain ldd
+# route resolves the binary against Ubuntu 26.04 symbols the base does not
+# carry and cries "not found" at a shipping tree, and the loader path is the
+# one the container will actually run. Empty lane dir: gate skips with a note.
+RUN set -eux; \
+    mkdir -p /opt/llama/imp; \
+    if [ ! -f /opt/llama/imp/bin/imp-server ]; then \
+        echo "note: no imp binaries in this build (cross-repo lane, no release this mode)"; \
+    else \
+        LD=/opt/llama/imp/lib/ld-linux-x86-64.so.2; \
+        test -x "$LD" || { echo "imp loader gate failed: $LD missing"; exit 1; }; \
+        for B in imp-server imp-cli; do \
+            BIN=/opt/llama/imp/libexec/$B; \
+            test -x "$BIN" || { echo "imp gate failed: $BIN missing"; exit 1; }; \
+            machine=$(od -An -j18 -N2 --endian=little -tx2 "$BIN" | tr -d ' \n'); \
+            case "$machine" in 3e|003e) ;; *) echo "imp arch gate failed for $B: e_machine=$machine, expected 3e/003e (EM_X86_64)"; exit 1 ;; esac; \
+            ldd_out=$("$LD" --library-path /opt/llama/imp/lib --verify "$BIN" "" 2>&1) || { echo "imp loader gate failed on $B: $ldd_out"; exit 1; }; \
+        done; \
+        head -n1 /opt/llama/imp/bin/imp-server | grep -q '^#!' || { echo "imp gate failed: bin/imp-server is not an interpreter script"; exit 1; }; \
+        echo "imp gate ok (x86-64 e_machine asserted on libexec; loader --verify green on both binaries)"; \
     fi
 
 # vanilla is the default llama-server on PATH.

@@ -209,9 +209,27 @@ for fork in $FORKS; do
     # source stays the author's repo (the infernix lesson: demanding a
     # nightly tag would kill every nightly build).
     if [ "$MODE" = "nightly" ]; then
-      tag=$(echo "$rels_json" | jq -r --arg f "$lane" \
-        '[.[] | select(.tag_name | test("^"+$f+"-nightly-[0-9a-f]+$"))]
-         | sort_by(.published_at) | .[-1].tag_name // empty')
+      # The builder-nightly lookup is asset-filtered, not tag-name-only: a
+      # builder tag is selectable exactly when the fetch can download it. A
+      # retired builder lane stays selectable by name forever - the builder
+      # repo keeps imp-nightly-<sha> releases of the deleted fork lane, the
+      # selector handed imp-nightly-607ee3003bab to the fetcher, the fetch
+      # downloads from field 4 (kekzl/imp), finds no asset under that tag
+      # there, nightly died 'No matching asset for imp' (CI run 47827154350,
+      # job 146656319100, measured on the PR head). The filter is the lane's
+      # NIGHTLY asset pattern (the second '@' half - the fetch's own nightly
+      # asset name): basalt's builder asset matches it and basalt keeps the
+      # builder nightly (nightly_always unchanged), imp's lane pattern
+      # imp-<ver>-linux-x86_64.tar.gz matches no builder asset, so the dead
+      # tag falls through to the author's newest release (the unsloth shape).
+      nightly_pat="$pat"
+      case "$nightly_pat" in
+        *@*) nightly_pat="${nightly_pat#*@}" ;;
+      esac
+      tag=$(echo "$rels_json" | jq -r --arg f "$lane" --arg asset_pat "$nightly_pat" '
+        [ .[] | select(.tag_name | test("^"+$f+"-nightly-[0-9a-f]+$"))
+          | select(.assets | any(.name | test($asset_pat))) ]
+        | sort_by(.published_at) | .[-1].tag_name // empty')
       if [ -n "$tag" ]; then
         echo "$lane $tag"
         emit_assets "$lane" "$SRC_REPO"
