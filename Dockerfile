@@ -185,15 +185,17 @@ export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PAT
 # a directory that does not exist yet (Inkling review). basalt is CUDA-only.
 # libcuda.so.1 exempt: driver library, injected by the container runtime at
 # launch, absent at build time - the only NEEDED the image cannot provide.
-# e_machine (ELF offset 18, little-endian u16) as hex, leading zeros stripped by
-# od -tx2: x86-64 = 0x3e -> '3e' (aarch64 is 0xb7 -> 'b7', i386 0x3 -> '3').
-# NOT '3e00': that is the byte pair 3e 00 read as one big-endian word.
+# e_machine (ELF offset 18, little-endian u16) in hex: x86-64 = 0x003e.
+# The compare accepts every od -tx2 width: GNU coreutils prints a 2-byte unit
+# zero-padded to 4 digits ('003e'), busybox strips leading zeros ('3e') - both
+# forms compared below (measured 12.07: the CI coreutils od prints '003e', the
+# leading-zero-strip doctrine is the compact form, not the coreutils one).
 # A file too short for the field makes od print nothing, so the compare fails
 # closed; a non-ELF file lands on the mismatch the same way.
 for B in basalt basalt-vision; do
     BIN="/opt/llama/basalt/bin/$B"
     machine=$(od -An -j18 -N2 --endian=little -tx2 "$BIN" | tr -d ' \n')
-    [ "$machine" = "3e" ] || { echo "basalt arch gate failed for $B: e_machine=$machine, expected 3e (EM_X86_64)"; exit 1; }
+    case "$machine" in 3e|003e) ;; *) echo "basalt arch gate failed for $B: e_machine=$machine, expected 3e/003e (EM_X86_64)"; exit 1 ;; esac
     ldd_out=$(ldd "$BIN" 2>&1) || { echo "basalt arch/ldd gate failed on $BIN: $ldd_out"; exit 1; }
     MISSING=$(printf '%s\n' "$ldd_out" | awk '/not found/{print $1}' | grep -v -x -e 'libcuda.so.1' || true)
     if [ -n "$MISSING" ]; then
@@ -231,7 +233,7 @@ RUN set -eux; \
     else \
         BIN=/opt/llama/unsloth/llama-server; \
         machine=$(od -An -j18 -N2 --endian=little -tx2 "$BIN" | tr -d ' \n'); \
-        [ "$machine" = "3e" ] || { echo "unsloth arch gate failed: e_machine=$machine, expected 3e (EM_X86_64)"; exit 1; }; \
+        case "$machine" in 3e|003e) ;; *) echo "unsloth arch gate failed: e_machine=$machine, expected 3e/003e (EM_X86_64)"; exit 1 ;; esac; \
         ldd_out=$(LD_LIBRARY_PATH=/usr/local/cuda/lib64 ldd "$BIN" 2>&1) || { echo "unsloth arch/ldd gate failed on $BIN: $ldd_out"; exit 1; }; \
         MISSING=$(printf '%s\n' "$ldd_out" | awk '/not found/{print $1}' | grep -v -x -e 'libcuda.so.1' || true); \
         if [ -n "$MISSING" ]; then \
@@ -266,7 +268,7 @@ RUN set -eux; \
     else \
         BIN=/opt/llama/infernix/infernix-serve; \
         machine=$(od -An -j18 -N2 --endian=little -tx2 "$BIN" | tr -d ' \n'); \
-        [ "$machine" = "3e" ] || { echo "ffmpeg7 arch gate failed: e_machine=$machine, expected 3e (EM_X86_64)"; exit 1; }; \
+        case "$machine" in 3e|003e) ;; *) echo "ffmpeg7 arch gate failed: e_machine=$machine, expected 3e/003e (EM_X86_64)"; exit 1 ;; esac; \
         ldd_out=$(LD_LIBRARY_PATH=/opt/llama/ffmpeg7 ldd "$BIN" 2>&1) || { echo "ffmpeg7 arch/ldd gate failed on $BIN: $ldd_out"; exit 1; }; \
         MISSING=$(printf '%s\n' "$ldd_out" | awk '/not found/{print $1}' | grep -v -x -e 'libcuda.so.1' || true); \
         if [ -n "$MISSING" ]; then \
