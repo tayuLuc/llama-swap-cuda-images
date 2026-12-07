@@ -121,6 +121,13 @@ COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/atomic /opt/llama/atomi
 # 404) - the next lane rebuild would have failed at git clone.
 # libcudart.so.13 already exists in the 13.x base, so no CUDA asset is needed.
 COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/imp /opt/llama/imp
+# Old-slot bridge (transitional, delete when no config references the old
+# path): the self-build lane shipped flat /opt/llama/imp/imp-server, the
+# author's tree is bin/+libexec/+lib/ with the loader in bin/. A symlink at
+# the old path keeps existing slots launching through the loader; a raw
+# exec of libexec/imp-server would die on the bundled glibc (the loader is
+# the contract, not a wrapper).
+RUN mkdir -p /opt/llama/imp && ln -sf /opt/llama/imp/bin/imp-server /opt/llama/imp/imp-server
 # Infernix: NInfer-lineage engine (Dense8/NVFP4 reader), not a llama.cpp fork.
 # ffmpeg/curl shared libs installed above; libcudart comes from the CUDA base.
 COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/infernix /opt/llama/infernix

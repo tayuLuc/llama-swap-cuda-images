@@ -12,7 +12,7 @@
 #
 # Backends:
 #   /opt/llama/<fork>/llama-server   llama.cpp forks, GGUF
-#   /opt/llama/imp/imp-server        imp, safetensors checkpoints (NVFP4/FP8)
+#   /opt/llama/imp/bin/imp-server        imp, safetensors checkpoints (NVFP4/FP8)
 
 macros:
   models_dir: "${env.MODELS_DIR:-/models}"
@@ -22,7 +22,7 @@ models:
   # imp is not a llama.cpp fork: own binary, own flags, own model formats.
   "qwen3.8-flash-next-nvfp4":
     cmd: |
-      /opt/llama/imp/imp-server
+      /opt/llama/imp/bin/imp-server
       --model ${models_dir}/qwen3.8-flash-next-nvfp4
       --port ${PORT}
       --gpu-layers -1
