@@ -43,7 +43,7 @@ prose 320 tok/s  ·  repetition 471 tok/s  ·  cold slot boot 8.5 s  ·  contain
 | **turboquant** | TheTom/llama-cpp-turboquant — quantized KV cache | `/opt/llama/turboquant/llama-server` |
 | **prism** | PrismML-Eng/llama.cpp | `/opt/llama/prism/llama-server` |
 | **atomic** | AtomicBot-ai fork with TurboQuant | `/opt/llama/atomic/llama-server` |
-| **imp** | a separate engine: safetensors NVFP4/FP8 checkpoints, its own flags | `/opt/llama/imp/imp-server` |
+| **imp** | kekzl/imp — safetensors NVFP4/FP8 checkpoints, its own flags; author's prebuilt, its own bundled loader | `/opt/llama/imp/bin/imp-server` |
 | **infernix** | NInfer-lineage engine: reads NVIDIA Dense8 and `.ngram` volumes directly | `/opt/llama/infernix/infernix-serve` |
 | **basalt** | a CUDA 13 MoE engine for Blackwell with speculative decoding — 470-570 tok/s measured on Inkling-2-Mini (26.11.2026) | `/opt/llama/basalt/bin/basalt` |
 | **unsloth** | Unsloth's pr-set: daily llama.cpp HEAD with a pinned set of not-yet-merged PRs (Inkling 2 CUDA fusions, QAT sampling defaults) — author's prebuilt CUDA 13 bundle, no compile on our side | `/opt/llama/unsloth/llama-server` |

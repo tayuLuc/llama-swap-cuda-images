@@ -38,11 +38,19 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # of bundled CUDA runtime, -cuda12-* is the wrong toolkit. strip=1: their
 # tarball packs ./llama-server at the archive root (no top dir), so one strip
 # level lands it in the lane dir.
+# imp ships its own release train too (v0.78.0-style tags, author's prebuilt
+# imp-<ver>-linux-x86_64.tar.gz, 93 entries): bin/ shell loaders, libexec/ ELF,
+# lib/ private loader + libs, share/doc licensing (MIT). strip=1 flattens the
+# versioned top dir. The old self-build row (imp-cuda13.4-imp-<mode>-amd64 from
+# the builder) died with its source: the builder cloned tayuLuc/imp, a fork of
+# kekzl/imp deleted between 09.10 and 07.12 (gh api 404, measured). The
+# required-binary path is bin/imp-server relative to the lane dir (basalt's
+# bin/basalt pattern), so the loader layout is what the fetcher asserts.
 BACKENDS='vanilla|llama\.cpp.*vanilla.*amd64\.tar\.gz$|llama-server
 turboquant|llama\.cpp.*turboquant.*amd64\.tar\.gz$|llama-server
 prism|llama\.cpp.*prism.*amd64\.tar\.gz$|llama-server
 atomic|llama\.cpp.*atomic.*amd64\.tar\.gz$|llama-server
-imp|imp-cuda13\.4-imp-[a-z]+-amd64\.tar\.gz$|imp-server
+imp|imp-[0-9.]+-linux-x86_64\.tar\.gz$|bin/imp-server|kekzl/imp|1
 infernix|infernix-cuda-13\.[0-9]+-infernix-stable-amd64\.tar\.gz$@infernix-cuda-13\.[0-9]+-infernix-nightly-amd64\.tar\.gz$|infernix infernix-serve
 basalt|basalt-v[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.gz$@llama\.cpp-.*basalt-nightly.*-amd64\.tar\.gz$|bin/basalt bin/basalt-vision|jesdga95/basalt|1|requirements.txt|builder
 unsloth|app-.*linux-x64-cuda13-newer\.tar\.gz$|llama-server|unslothai/llama.cpp|1'
