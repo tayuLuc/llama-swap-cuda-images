@@ -46,6 +46,16 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # kekzl/imp deleted between 09.10 and 07.12 (gh api 404, measured). The
 # required-binary path is bin/imp-server relative to the lane dir (basalt's
 # bin/basalt pattern), so the loader layout is what the fetcher asserts.
+# Nightly rides the author's train too (the unsloth shape): the lane ships NO
+# field 7 'builder' marker on purpose. The selector's nightly cross-branch
+# prefers a builder <lane>-nightly-<sha> tag in SRC_REPO first, and the builder
+# repo still carries dead imp-nightly-<sha> releases from the deleted fork's
+# lane (imp-nightly-607ee3003bab, asset 18 MB of 19.10) - the selector picked
+# it, the fetch (repo = field 4 = kekzl/imp) found no such asset there, and
+# the nightly build died 'No matching asset for imp' (CI run 47827154350,
+# job 146656319100, measured on the PR head). No builder marker = no nightly
+# in SRC_REPO by design = the author's newest release IS the nightly: imp
+# releases v-tags at a daily cadence (v0.74 02.12, v0.78 06.12).
 BACKENDS='vanilla|llama\.cpp.*vanilla.*amd64\.tar\.gz$|llama-server
 turboquant|llama\.cpp.*turboquant.*amd64\.tar\.gz$|llama-server
 prism|llama\.cpp.*prism.*amd64\.tar\.gz$|llama-server
