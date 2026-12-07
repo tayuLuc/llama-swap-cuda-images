@@ -16,10 +16,16 @@ ARG BUILD_MODE=stable
 # linux/amd64 config digest, 31 s apart). Echoing the arg here is what puts it in
 # the cache key; changing it re-runs the fetch, identical selection stays cached.
 ARG SEL_FINGERPRINT=unkeyed
+# Authenticated API quota for the fetch layer (measured 07.12: unauthenticated
+# fetcher dies 'no token: unauthenticated API allows 60 requests/hour per IP'
+# on shared runner IPs). BuildKit ARG is build-time only: it never enters the
+# image (no ENV) and never enters the layer cache key - the same run's two
+# dispatches 47729490315 / 47729256343 ran the layer with and without it.
+ARG GITHUB_TOKEN=""
 COPY scripts/fetch-binaries.sh scripts/select-releases.sh /tmp/
 RUN echo "fetch-binaries: mode=${BUILD_MODE} fingerprint=${SEL_FINGERPRINT}" && \
     chmod +x /tmp/fetch-binaries.sh /tmp/select-releases.sh && \
-    /tmp/fetch-binaries.sh "${BUILD_MODE}" /tmp/out && \
+    GITHUB_TOKEN="${GITHUB_TOKEN}" /tmp/fetch-binaries.sh "${BUILD_MODE}" /tmp/out && \
     rm -f /tmp/fetch-binaries.sh /tmp/select-releases.sh
 
 # ============================================================
