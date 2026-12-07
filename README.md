@@ -79,7 +79,7 @@ Every image build cuts an immutable tag **and** a GitHub release listing the exa
 ```text
 vanilla: vanilla-2d5b3ddde360     turboquant: turboquant-f7c3638e83ff
 prism: prism-f70247610e58         atomic: atomic-1937695dc64e
-imp: imp-e1adccbea6fa             infernix: infernix-f768ca097771
+imp: v0.78.0                      infernix: infernix-f768ca097771
 basalt: v0.5.7
 ```
 

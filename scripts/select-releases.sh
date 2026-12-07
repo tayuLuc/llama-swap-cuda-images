@@ -82,25 +82,15 @@ emit_assets() {
       | "\($f) \(.id) \(.size) \(.updated_at)"' >> "$SELECT_ASSETS_FILE"
     return 0
   fi
-  # SRC_REPO lane (a builder-built tag from the forks/builder repo). The builder
-  # publishes one asset per lane per tag, so the full asset list of the picked
-  # tag IS the fingerprint, filtered by the lane pattern. The filter is a no-op
-  # for a builder-packed asset (the builder names the asset to the table
-  # pattern) and it keeps the run-163 class visible: a republished tag with a
-  # different asset moves the key. The republished-asset lesson is NOT a licence
-  # to fingerprint a release the fetcher never downloads: a lane whose fetch
-  # repo (field 4) differs from SRC_REPO must select from the author's repo
-  # (name@repo@pat, the basalt/unsloth shape), so its fingerprint reads the
-  # author's release - that is why imp went cross-repo, and why basalt's
-  # nightly keeps the SRC_REPO builder path: its tag and its asset both live
-  # in the builder repo.
-  echo "$rels_json" | jq -r --arg f "$1" --arg nightly "$MODE" --arg pat "$pat" '
+  # SRC_REPO lane: the selection is by tag prefix, the builder publishes one
+  # asset per lane per tag, so there is no lane pattern to filter by and the
+  # full asset list of the picked tag IS the fingerprint.
+  echo "$rels_json" | jq -r --arg f "$1" --arg nightly "$MODE" '
       (if $nightly == "nightly"
        then ([ .[] | select(.tag_name | test("^"+$f+"-nightly-[0-9a-f]+$")) ])
        else ([ .[] | select(.tag_name | test("^"+$f+"-")) | select(.tag_name | test("nightly") | not) | select(.prerelease | not) ])
        end)
       | sort_by(.published_at) | (last // empty) | .assets[]?
-      | select(.name | test($pat))
       | "\($f) \(.id) \(.size) \(.updated_at)"' >> "$SELECT_ASSETS_FILE"
 }
 
