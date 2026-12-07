@@ -159,6 +159,19 @@ RUN mkdir -p /opt/llama/basalt \
 # the standalone interpreter must be self-contained on this base; the venv
 # must import everything serve/ needs (requirements.txt, torch-free by design).
 # Empty lane dir (nightly): the whole gate is skipped with a note, like infernix.
+#
+# The ldd gate cannot be `ldd $BIN | awk '/not found/'` alone. glibc's ldd
+# (elf/ldd.bash.in) verifies a foreign-architecture binary in the --verify
+# probe: it dies BEFORE printing the NEEDED table - message on STDERR, exit 1,
+# stdout empty. The 'not found' lines exist only on the trace path of a
+# loadable binary, so a pipe-fed awk sees nothing, MISSING stays empty, and an
+# arm64 binary in an amd64 image prints 'gate ok' (measured in CI: run
+# 47780794743, job stable: 'not a dynamic executable' x2, then 'basalt ABI
+# gate ok'). Capture ldd's output WITH STDERR and fail the run on ldd's own
+# exit code. The architecture assert below is the belt: the ldd exit code is a
+# proxy that fires only when the loader refuses the binary, e_machine is the
+# fact - it also catches an arm64 ELF on an arm64 runner, where glibc ldd
+# verifies the native ELF and exits 0.
 RUN <<'EOF'
 set -eux
 if [ ! -x /opt/llama/basalt/bin/basalt ]; then
@@ -172,16 +185,30 @@ export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PAT
 # a directory that does not exist yet (Inkling review). basalt is CUDA-only.
 # libcuda.so.1 exempt: driver library, injected by the container runtime at
 # launch, absent at build time - the only NEEDED the image cannot provide.
+# e_machine (ELF offset 18, little-endian u16) as hex, leading zeros stripped by
+# od -tx2: x86-64 = 0x3e -> '3e' (aarch64 is 0xb7 -> 'b7', i386 0x3 -> '3').
+# NOT '3e00': that is the byte pair 3e 00 read as one big-endian word.
+# A file too short for the field makes od print nothing, so the compare fails
+# closed; a non-ELF file lands on the mismatch the same way.
 for B in basalt basalt-vision; do
-    MISSING=$(ldd "/opt/llama/basalt/bin/$B" | awk '/not found/{print $1}' | grep -v -x -e 'libcuda.so.1' || true)
+    BIN="/opt/llama/basalt/bin/$B"
+    machine=$(od -An -j18 -N2 --endian=little -tx2 "$BIN" | tr -d ' \n')
+    [ "$machine" = "3e" ] || { echo "basalt arch gate failed for $B: e_machine=$machine, expected 3e (EM_X86_64)"; exit 1; }
+    ldd_out=$(ldd "$BIN" 2>&1) || { echo "basalt arch/ldd gate failed on $BIN: $ldd_out"; exit 1; }
+    MISSING=$(printf '%s\n' "$ldd_out" | awk '/not found/{print $1}' | grep -v -x -e 'libcuda.so.1' || true)
     if [ -n "$MISSING" ]; then
         echo "basalt ABI gate failed for $B: unresolved libraries: $MISSING"
-        ldd "/opt/llama/basalt/bin/$B" | grep "not found"
+        printf '%s\n' "$ldd_out" | grep "not found"
         exit 1
     fi
 done
-echo "basalt ABI gate ok (basalt + basalt-vision; libcuda.so.1 exempt)"
-ldd /opt/venv/bin/python | awk '/not found/{print $1}' | grep . && { echo "standalone python gate failed: see not-found above"; exit 1; } || true
+echo "basalt ABI gate ok (basalt + basalt-vision; x86-64 e_machine asserted; libcuda.so.1 exempt)"
+# Same capture form as the engine gates above (the file is an x86-64
+# python-build-standalone interpreter, so ldd's exit code is the signal here,
+# not the awk on a NEEDED table: a broken interpreter prints nothing and must
+# not read as green).
+ldd_py=$(ldd /opt/venv/bin/python 2>&1) || { echo "standalone python arch/ldd gate failed: $ldd_py"; exit 1; }
+printf '%s\n' "$ldd_py" | awk '/not found/{print $1}' | grep . && { echo "standalone python gate failed: see not-found above"; exit 1; } || true
 /opt/venv/bin/python -c "import sys; print('python', sys.version.split()[0], 'venv gate ok')"
 # ssl + sqlite3 are the python-build-standalone classics (libssl/libffi not
 # self-contained on a new base); the nine are requirements.txt's runtime set.
@@ -202,13 +229,17 @@ RUN set -eux; \
     if [ ! -x /opt/llama/unsloth/llama-server ]; then \
         echo "note: no unsloth binaries in this build (cross-repo lane, no release this mode)"; \
     else \
-        MISSING=$(LD_LIBRARY_PATH=/usr/local/cuda/lib64 ldd /opt/llama/unsloth/llama-server | awk '/not found/{print $1}' | grep -v -x -e 'libcuda.so.1' || true); \
+        BIN=/opt/llama/unsloth/llama-server; \
+        machine=$(od -An -j18 -N2 --endian=little -tx2 "$BIN" | tr -d ' \n'); \
+        [ "$machine" = "3e" ] || { echo "unsloth arch gate failed: e_machine=$machine, expected 3e (EM_X86_64)"; exit 1; }; \
+        ldd_out=$(LD_LIBRARY_PATH=/usr/local/cuda/lib64 ldd "$BIN" 2>&1) || { echo "unsloth arch/ldd gate failed on $BIN: $ldd_out"; exit 1; }; \
+        MISSING=$(printf '%s\n' "$ldd_out" | awk '/not found/{print $1}' | grep -v -x -e 'libcuda.so.1' || true); \
         if [ -n "$MISSING" ]; then \
             echo "unsloth ABI gate failed: unresolved libraries: $MISSING"; \
-            LD_LIBRARY_PATH=/usr/local/cuda/lib64 ldd /opt/llama/unsloth/llama-server | grep "not found"; \
+            printf '%s\n' "$ldd_out" | grep "not found"; \
             exit 1; \
         fi; \
-        echo "unsloth ABI gate ok"; \
+        echo "unsloth ABI gate ok (x86-64 e_machine asserted)"; \
     fi
 
 # vanilla is the default llama-server on PATH.
@@ -233,13 +264,17 @@ RUN set -eux; \
     if [ ! -x /opt/llama/infernix/infernix-serve ]; then \
         echo "note: no infernix binaries in this build (optional lane, nightly mode)"; \
     else \
-        MISSING=$(LD_LIBRARY_PATH=/opt/llama/ffmpeg7 ldd /opt/llama/infernix/infernix-serve | awk '/not found/{print $1}' | grep -v -x -e 'libcuda.so.1' || true); \
+        BIN=/opt/llama/infernix/infernix-serve; \
+        machine=$(od -An -j18 -N2 --endian=little -tx2 "$BIN" | tr -d ' \n'); \
+        [ "$machine" = "3e" ] || { echo "ffmpeg7 arch gate failed: e_machine=$machine, expected 3e (EM_X86_64)"; exit 1; }; \
+        ldd_out=$(LD_LIBRARY_PATH=/opt/llama/ffmpeg7 ldd "$BIN" 2>&1) || { echo "ffmpeg7 arch/ldd gate failed on $BIN: $ldd_out"; exit 1; }; \
+        MISSING=$(printf '%s\n' "$ldd_out" | awk '/not found/{print $1}' | grep -v -x -e 'libcuda.so.1' || true); \
         if [ -n "$MISSING" ]; then \
             echo "ffmpeg7 ABI gate failed: unresolved libraries: $MISSING"; \
-            LD_LIBRARY_PATH=/opt/llama/ffmpeg7 ldd /opt/llama/infernix/infernix-serve | grep "not found"; \
+            printf '%s\n' "$ldd_out" | grep "not found"; \
             exit 1; \
         fi; \
-        echo "ffmpeg7 ABI gate ok (libcuda.so.1 exempt: the driver library is injected by the container runtime, absent at build time)"; \
+        echo "ffmpeg7 ABI gate ok (x86-64 e_machine asserted; libcuda.so.1 exempt: the driver library is injected by the container runtime, absent at build time)"; \
     fi; \
     rm -rf /tmp/ff7 /var/cache/apt/archives /var/lib/apt/lists/* /etc/apt/sources.list.d/noble.list
 ENV LD_LIBRARY_PATH="/opt/llama/ffmpeg7"

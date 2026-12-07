@@ -45,17 +45,46 @@ if [ -n "${SELECT_ASSETS_FILE:-}" ]; then
 fi
 emit_assets() {
   # $1 = lane; $2 = repo whose release list the asset lines come from (default
-  # SRC_REPO). The asset lines are taken from the release this selection picked,
-  # i.e. the newest release of the mode, which is exactly what the `tag` below
-  # resolves to. Keeping the lookup on published_at (not on the tag string)
-  # avoids re-implementing the tag regex a second time here.
+  # SRC_REPO); $3 = lane asset regex. The asset lines are taken from the release
+  # this selection picked, i.e. the newest release of the mode, which is exactly
+  # what the `tag` below resolves to. Keeping the lookup on published_at (not on
+  # the tag string) avoids re-implementing the tag regex a second time here.
   [ -n "${SELECT_ASSETS_FILE:-}" ] && [ -n "$1" ] || return 0
   local repo="${2:-$SRC_REPO}"
   local pat="${3:-$ASSET_PAT_CROSS}"
+  # Mode-qualified lane pattern ('@' pair, the convention fetch-binaries.sh
+  # splits the same way): first half is the stable asset, second the nightly
+  # one. A lane that needs both halves carries a pipe in field 2 of the table,
+  # which the table separator forbids, so the two patterns ride '@'.
+  case "$pat" in
+    *@*) case "$MODE" in
+           stable)  pat="${pat%%@*}" ;;
+           nightly) pat="${pat#*@}" ;;
+         esac ;;
+  esac
   # Local on purpose: the main loop keeps the forks-repo list in the global
   # rels_json; clobbering it from here would poison the next lane's selection.
   local rels_json
   rels_json=$(rels_of "$repo")
+  if [ "$repo" != "$SRC_REPO" ]; then
+    # Cross-repo lane. Emit ONLY the assets the lane pattern matches - the same
+    # predicate (and the same $pat) the selector picked the release by and the
+    # fetcher downloads by. Emitting every asset of the tag made the fingerprint
+    # blind to an architecture swap: the author uploads linux-arm64 and
+    # linux-x64 under one tag, so packing arm64 instead of x64 kept the cache
+    # key identical - the run 163/303 class, one arch in, the other shipped.
+    echo "$rels_json" | jq -r --arg f "$1" --arg asset_pat "$pat" '
+      [ .[] | select(.prerelease | not)
+        | select(.tag_name | test("-(nightly|rc|alpha|beta)[0-9.]*$"; "i") | not)
+        | select(.assets | any(.name | test($asset_pat))) ]
+      | sort_by(.published_at) | (last // empty) | .assets[]?
+      | select(.name | test($asset_pat))
+      | "\($f) \(.id) \(.size) \(.updated_at)"' >> "$SELECT_ASSETS_FILE"
+    return 0
+  fi
+  # SRC_REPO lane: the selection is by tag prefix, the builder publishes one
+  # asset per lane per tag, so there is no lane pattern to filter by and the
+  # full asset list of the picked tag IS the fingerprint.
   echo "$rels_json" | jq -r --arg f "$1" --arg nightly "$MODE" '
       (if $nightly == "nightly"
        then ([ .[] | select(.tag_name | test("^"+$f+"-nightly-[0-9a-f]+$")) ])
@@ -63,19 +92,6 @@ emit_assets() {
        end)
       | sort_by(.published_at) | (last // empty) | .assets[]?
       | "\($f) \(.id) \(.size) \(.updated_at)"' >> "$SELECT_ASSETS_FILE"
-  # Cross-repo lanes carry plain version tags (v0.5.7), not "<lane>-..." tags:
-  # the fork-prefix regex above matches nothing, select them by recency instead.
-  case "$repo" in
-    "$SRC_REPO") ;;
-    *)
-      echo "$rels_json" | jq -r --arg f "$1" --arg asset_pat "$pat" '
-        [ .[] | select(.prerelease | not)
-          | select(.tag_name | test("-(nightly|rc|alpha|beta)[0-9.]*$"; "i") | not)
-          | select(.assets | any(.name | test($asset_pat))) ]
-        | sort_by(.published_at) | (last // empty) | .assets[]?
-        | "\($f) \(.id) \(.size) \(.updated_at)"' >> "$SELECT_ASSETS_FILE"
-      ;;
-  esac
 }
 
 # Lanes that are optional in nightly mode (space separated, env-overridable).
@@ -206,21 +222,38 @@ for fork in $FORKS; do
       # HEAD builds (bNNNN-mix-<sha>), so "the commit upstream has not
       # released yet" is exactly what their latest release ships. Basalt never
       # lands here: its builder nightly exists (nightly_always in forks.json).
-      tag=$(rels_of "$repo" | jq -r --arg asset_pat "$pat" '
+      # A mode-qualified lane pattern takes its NIGHTLY half here: in nightly
+      # mode the author's asset IS the nightly content, and basalt's stable
+      # half (-linux-x64) is the only name the author ever ships.
+      fallback_pat="$pat"
+      case "$fallback_pat" in
+        *@*) fallback_pat="${fallback_pat#*@}" ;;
+      esac
+      tag=$(rels_of "$repo" | jq -r --arg asset_pat "$fallback_pat" '
         [ .[] | select(.prerelease | not)
           | select(.tag_name | test("-(nightly|rc|alpha|beta)[0-9.]*$"; "i") | not)
           | select(.assets | any(.name | test($asset_pat))) ]
         | sort_by(.published_at) | (last // empty) | .tag_name')
       if [ -n "$tag" ]; then
         echo "$lane $tag"
-        emit_assets "$lane" "$repo" "$pat"
+        emit_assets "$lane" "$repo" "$fallback_pat"
         continue
       fi
       echo "   $lane: cross-repo lane, no nightly release anywhere (image ships without it)" >&2
       echo "$lane "
       continue
     fi
-    tag=$(rels_of "$repo" | jq -r --arg asset_pat "$pat" '
+    # Same mode split as emit_assets: a mode-qualified pattern selects by the
+    # half for this mode (basalt stable = the author's -linux-x64 asset).
+    # No `local` here: this is the main loop's top level, not a function.
+    tag_pat="$pat"
+    case "$tag_pat" in
+      *@*) case "$MODE" in
+             stable)  tag_pat="${tag_pat%%@*}" ;;
+             nightly) tag_pat="${tag_pat#*@}" ;;
+           esac ;;
+    esac
+    tag=$(rels_of "$repo" | jq -r --arg asset_pat "$tag_pat" '
       [ .[] | select(.prerelease | not)
         | select(.tag_name | test("-(nightly|rc|alpha|beta)[0-9.]*$"; "i") | not)
         | select(.assets | any(.name | test($asset_pat))) ]

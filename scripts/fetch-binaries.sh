@@ -21,9 +21,16 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # imp-server/imp-cli under a differently named asset. basalt ships a whole tree
 # (bin/ serve/ tools/ data/ docs/ requirements.txt) under a versioned top
 # directory, from its own repo - hence the strip and repo fields. The basalt
-# asset pattern is pipe-free (the table field separator is a pipe): a loose
-# "basalt*.tar.gz" is exact here - stable ships basalt-vX.Y.Z-linux-x64, the
-# builder lane ships llama.cpp-cuda-13.2-basalt-nightly-amd64, the author's
+# asset pattern is pipe-free (the table field separator is a pipe): a '|' in
+# field 2 splits the row and silently shifts every field right of it. The lane
+# needs TWO patterns - the author's stable and the builder's nightly asset have
+# different names - so they ride the '@' mode-separator the infernix row uses:
+# the fetcher and the selector each take the half for their own mode. Stable
+# half pins the author's basalt-vX.Y.Z-linux-x64: the author uploads
+# basalt-vX.Y.Z-linux-arm64 FIRST, so the old loose "basalt.*\.tar\.gz$" plus
+# the fetcher's first-match packed arm64 into an amd64 image. Nightly half
+# matches the builder's llama.cpp-cuda-<ver>-basalt-nightly-amd64 (the CUDA
+# version in the asset name floats, so it stays wildcarded). The author's
 # Windows archives are .zip and never match.
 # Unsloth ships its own release train (bNNNN-mix-<sha>, author's prebuilt CUDA 13
 # bundles, no builder compile): a pr-set of unmerged upstream PRs on llama.cpp
@@ -37,7 +44,7 @@ prism|llama\.cpp.*prism.*amd64\.tar\.gz$|llama-server
 atomic|llama\.cpp.*atomic.*amd64\.tar\.gz$|llama-server
 imp|imp-cuda13\.4-imp-[a-z]+-amd64\.tar\.gz$|imp-server
 infernix|infernix-cuda-13\.[0-9]+-infernix-stable-amd64\.tar\.gz$@infernix-cuda-13\.[0-9]+-infernix-nightly-amd64\.tar\.gz$|infernix infernix-serve
-basalt|basalt.*\.tar\.gz$|bin/basalt bin/basalt-vision|jesdga95/basalt|1|requirements.txt|builder
+basalt|basalt-v[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.gz$@llama\.cpp-.*basalt-nightly.*-amd64\.tar\.gz$|bin/basalt bin/basalt-vision|jesdga95/basalt|1|requirements.txt|builder
 unsloth|app-.*linux-x64-cuda13-newer\.tar\.gz$|llama-server|unslothai/llama.cpp|1'
 
 # Cross lanes (field 4) carry their asset regex as a third @segment, so the
