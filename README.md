@@ -99,8 +99,8 @@ Rollback is a `docker pull` of any twin, not a rebuild.
 
 | | | | |
 |---|---|---|---|
-| ABI sanity gate: every binary must link `libcudart.so.13` | CUDA base pinned by digest, not by floating tag | alpine fetch stage — build deps never reach the runtime image | the container runs as the non-root `app` user |
-| basalt venv built by uv from `requirements.txt`, zero system python | release pruning so ghcr doesn't bloat | no baked HEALTHCHECK: your orchestrator probes `:8080/v1/models` | llama-swap itself hot-reloads slots with `--watch-config` |
+| ABI sanity gate: every NEEDED must resolve on the CUDA base; basalt adds a `.nv_fatbin` + `libcublas.so.13` probe (its CUDA runtime links statically, its NEEDED carries no CUDA) | CUDA base pinned by digest, not by floating tag | alpine fetch stage — build deps never reach the runtime image | the container runs as the non-root `app` user |
+| basalt venv built by uv from the author's manifest — `requirements.txt` (release-train form) or `pyproject.toml` + `uv.lock` (`uv sync --locked`) — zero system python | release pruning so ghcr doesn't bloat | no baked HEALTHCHECK: your orchestrator probes `:8080/v1/models` | llama-swap itself hot-reloads slots with `--watch-config` |
 
 ## Reliability notes
 

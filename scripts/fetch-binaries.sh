@@ -19,8 +19,23 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # name|asset regex|required binaries[|repo][|strip-components][|required files]
 # The forks all ship llama-server. imp is a separate engine and ships
 # imp-server/imp-cli under a differently named asset. basalt ships a whole tree
-# (bin/ serve/ tools/ data/ docs/ requirements.txt) under a versioned top
+# (bin/ serve/ tools/ data/ docs/ + a python manifest) under a versioned top
 # directory, from its own repo - hence the strip and repo fields. The basalt
+# python manifest ships in TWO live forms that coexist in the same source repo
+# indefinitely: the author's release train (v0.7.3: top-level requirements.txt,
+# 9 pins) and every tree cut after upstream 6b1012efdb5a (requirements.txt
+# deleted, the packer files pyproject.toml + uv.lock, same 9 pins,
+# requires-python ">=3.12" - measured tar listings + gh api on 13.12). Stable
+# mode fetches the author's repo (field 4 = old form for now), nightly fetches
+# the builder's (field 7 = the new form from the first red-ref publish), so the
+# image must take both. Field 6 is EMPTY for this lane: a fixed required-file
+# list cannot say "A or (B and C)" - a lane-specific predicate below accepts
+# either form, fails a tree that carries neither, names both candidates when
+# it does, and hands the CHOSEN form to the venv stage through
+# $DEST/<lane>/.manifest-form (a handoff file THIS script writes - the author's
+# pins are never synthesized; our pins posing as theirs are drift with no
+# owner). The builder's lane gate (builder PR #9) carries the identical
+# predicate - one rule, both sides. The basalt
 # asset pattern is pipe-free (the table field separator is a pipe): a '|' in
 # field 2 splits the row and silently shifts every field right of it. The lane
 # needs TWO patterns - the author's stable and the builder's nightly asset have
@@ -62,7 +77,7 @@ prism|llama\.cpp.*prism.*amd64\.tar\.gz$|llama-server
 atomic|llama\.cpp.*atomic.*amd64\.tar\.gz$|llama-server
 imp|imp-[0-9.]+-linux-x86_64\.tar\.gz$|bin/imp-server|kekzl/imp|1
 infernix|infernix-cuda-13\.[0-9]+-infernix-stable-amd64\.tar\.gz$@infernix-cuda-13\.[0-9]+-infernix-nightly-amd64\.tar\.gz$|infernix infernix-serve
-basalt|basalt-v[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.gz$@llama\.cpp-.*basalt-nightly.*-amd64\.tar\.gz$|bin/basalt bin/basalt-vision|jesdga95/basalt|1|requirements.txt|builder
+basalt|basalt-v[0-9]+\.[0-9]+\.[0-9]+-linux-x64\.tar\.gz$@llama\.cpp-.*basalt-nightly.*-amd64\.tar\.gz$|bin/basalt bin/basalt-vision|jesdga95/basalt|1||builder
 unsloth|app-.*linux-x64-cuda13-newer\.tar\.gz$|llama-server|unslothai/llama.cpp|1'
 
 # Cross lanes (field 4) carry their asset regex as a third @segment, so the
@@ -156,13 +171,43 @@ while IFS=' ' read -r name tag; do
     # that died on a path.
     echo "-> $lane: no $MODE release, optional lane, shipping image without it"
     mkdir -p "$DEST/$lane"
-    # The basalt venv stage COPYes requirements.txt unconditionally, so a fully
-    # empty lane dir fails that COPY (and the build) in nightly. The stub keeps
-    # the dir non-empty - a 0-byte requirements builds an empty venv, and the
-    # basalt gate skips on the missing binary. The dir must also be dereferencable
+    # The basalt venv stage reads .manifest-form from the lane dir and installs
+    # from the manifest it names, so a fully empty lane dir must carry the
+    # lock-form trio (stub pyproject + stub uv.lock + form marker): uv sync
+    # --locked audits it green and bakes an empty venv (probed on uv 0.5.9, the
+    # pinned stage version: rc 0, site-packages empty), and the basalt gate
+    # skips on the missing binary. An empty dir with no marker dies in the
+    # stage as an unnamed "no .manifest-form" FATAL, and a 0-byte pair - the
+    # shape the old requirements.txt stub had - as a TOML parse error: the stub
+    # names the lane's state instead. The dir must also be dereferencable
     # by the final-stage symlink; the RUN mkdir -p there is the primary fix,
     # this stub is the belt.
-    [ "$lane" = "basalt" ] && : > "$DEST/$lane/requirements.txt"
+    if [ "$lane" = "basalt" ]; then
+      cat > "$DEST/$lane/pyproject.toml" <<'STUB_PYPROJECT'
+# Nightly-lane stub written by scripts/fetch-binaries.sh: this lane shipped no
+# basalt release, the stub only keeps the venv stage and the Dockerfile COPYs
+# resolving (COPY of a missing file fails the build). uv sync installs nothing
+# here; the basalt gate in the final stage skips on the missing binary.
+[project]
+name = "basalt"
+version = "0"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv]
+package = false
+STUB_PYPROJECT
+      cat > "$DEST/$lane/uv.lock" <<'STUB_LOCK'
+version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "basalt"
+version = "0"
+source = { virtual = "." }
+STUB_LOCK
+      echo lock > "$DEST/$lane/.manifest-form"
+    fi
     continue
   fi
 
@@ -230,14 +275,35 @@ while IFS=' ' read -r name tag; do
       missing="$missing $lane"
     fi
   done
-  # requirements.txt feeds the venv stage in the Dockerfile; a tree without it
-  # fails there as a cryptic uv error, name it here.
+  # Field 6 lists UNCONDITIONALLY required files (basalt opts out: its manifest
+  # is the conditional form below, its lane dir must always exist). A tree
+  # missing one fails the run here, naming the file, instead of dying later in
+  # the Dockerfile as a cryptic COPY/uv error on a path.
   for f in $want_files; do
     if [ ! -f "$DEST/$lane/$f" ]; then
       echo "!! $lane: $tag unpacked without $f" >&2
       missing="$missing $lane"
     fi
   done
+  # basalt's python manifest is a two-form union (table comment above; the
+  # builder's lane gate carries the same predicate). Detect, record, move on:
+  # the venv stage installs by the marker, never by a guess. The lock pair
+  # wins over a coexisting requirements.txt (exact pins beat a flat file; a
+  # tree carrying both is lock-era, its requirements.txt the leftover). A tree
+  # with NEITHER is the red the old single-form assert existed to catch: name
+  # both candidates, fail the lane.
+  if [ "$lane" = "basalt" ]; then
+    if [ -f "$DEST/$lane/pyproject.toml" ] && [ -f "$DEST/$lane/uv.lock" ]; then
+      echo lock > "$DEST/$lane/.manifest-form"
+      echo "   form: lock (pyproject.toml + uv.lock)"
+    elif [ -f "$DEST/$lane/requirements.txt" ]; then
+      echo requirements > "$DEST/$lane/.manifest-form"
+      echo "   form: requirements (requirements.txt)"
+    else
+      echo "!! $lane: $tag unpacked with neither pyproject.toml+uv.lock nor requirements.txt - unknown manifest form" >&2
+      missing="$missing $lane"
+    fi
+  fi
 done <<< "$selected"
 
 if [ -n "$missing" ]; then

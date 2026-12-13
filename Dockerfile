@@ -47,7 +47,22 @@ FROM ghcr.io/mostlygeek/llama-swap:cpu AS llama-swap
 # (openssl/sqlite bundled) built against glibc 2.17, so it runs on this
 # ubuntu base and on a future slimmed base unchanged - no apt python enters
 # the runtime image.
-# Nightly ships an empty basalt lane (stub requirements): the stage then bakes
+# The dependency contract is the AUTHOR's, in WHICHEVER of its two live forms
+# the lane shipped: the release train (v0.7.3-era: requirements.txt, 9 pins)
+# and everything cut after upstream 6b1012efdb5a (pyproject.toml + uv.lock, the
+# same 9 pins, requires-python ">=3.12" - measured on the red ref: 19 packages,
+# basalt as a virtual project). Stable fetches the author's repo (old form for
+# now), nightly the builder's (new form from the first red-ref publish): both
+# forms coexist in this image indefinitely, the fetch stage detects the form
+# and writes .manifest-form, this stage installs by it and never guesses.
+# requires-python ">=3.12" vs this stage's python3.13: compatible, and not by
+# hope - measured end-to-end on uv 0.5.9 (the pinned image): uv python install
+# 3.13 (cpython-3.13.1) + uv venv + uv sync --locked --no-install-project on
+# the red-ref pair = rc 0, all 9 pins installed, venv imports green.
+# Synthesizing a manifest here would ship OUR pins posing as the author's -
+# drift with no owner.
+# Nightly ships an empty basalt lane (lock-form stub trio - minimal valid uv
+# project + marker, written by fetch-binaries.sh): the stage then bakes
 # a bare interpreter + empty venv (~40 MB) for a lane that ships no binaries.
 # Accepted knowingly: gating the stage behind a build-arg adds a mode the
 # workflow would have to keep in sync with fetch's OPTIONAL_NIGHTLY.
@@ -55,7 +70,13 @@ FROM ghcr.io/mostlygeek/llama-swap:cpu AS llama-swap
 FROM ghcr.io/astral-sh/uv:0.5.9-python3.13-bookworm-slim@sha256:3c1165f681c3f433fae92b87da9d426282b5b7f10a04409ec3be2ccd28778a65 AS basalt-venv
 ARG PYTHON_VERSION=3.13
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
-COPY --from=fetcher /tmp/out/basalt/requirements.txt /tmp/basalt-requirements.txt
+# Whole lane dir, not named manifest files: the form is not known at build-parse
+# time and COPY of a missing file kills the build - a fixed manifest COPY can
+# only exist for ONE form. The lane tree (~200 MB unpacked, the engine binary
+# included) lands in THIS stage's fs only: it is discarded with the stage, the
+# runtime image COPYs /opt/uv and /opt/llama/basalt/.venv out of here, never
+# the tree. The cost is build-time layer bytes, not image bytes.
+COPY --from=fetcher /tmp/out/basalt /opt/llama/basalt
 # Quoted heredoc: zero escaping, and the builder does NOT expand $vars - the
 # shell sees them all. ARG PYTHON_VERSION arrives as env; runtime vars
 # ($(...), $1) stay the shell's. Unquoted heredoc would eat the runtime ones.
@@ -69,7 +90,37 @@ PYROOT=$(ls -d /opt/uv/python/cpython-${PYTHON_VERSION}.* | head -1)
 # and whatever path resolution the author's launcher uses, the venv is real at
 # the documented location - pyvenv.cfg sits next to bin/python there.
 uv venv --python "$PYROOT/bin/python${PYTHON_VERSION}" /opt/llama/basalt/.venv
-uv pip install --python /opt/llama/basalt/.venv/bin/python --no-cache-dir -r /tmp/basalt-requirements.txt
+# Install by the form the fetch stage DETECTED (.manifest-form; the fetcher
+# fails the lane when a tree carries neither form, so a missing/garbage marker
+# here means a broken handoff, not an unknown lane state - FATAL, no guessing):
+#  - lock: uv sync resolves the project at the CWD /opt/llama/basalt and
+#    installs into .venv THERE - the same final-path venv built above - so
+#    bin/basalt serve finds the pins where the author documented them.
+#    --locked, NOT --frozen: measured on uv 0.5.9, the exact pinned image -
+#    --frozen installs from a lock that CONTRADICTS pyproject.toml (rc 0 on a
+#    hand-drifted pair: pyproject numpy==2.5.2 vs lock 2.5.3), while --locked
+#    fails the same drift (rc 2, "The lockfile at `uv.lock` needs to be
+#    updated"). The author's lock is consumed as-is: a stale lock is a build
+#    failure, never a silent re-resolve. --no-install-project: pyproject
+#    declares package=false (virtual: the tree runs from source, never
+#    installed), and the flag is the belt against a future packaged project
+#    table building the tree's shell into the venv.
+#  - requirements: the author's flat pin file, pip semantics - the venv built
+#    at the final path above, exactly as this stage shipped for a year.
+FORM=$(cat /opt/llama/basalt/.manifest-form 2>/dev/null || echo missing)
+case "$FORM" in
+  lock)
+    cd /opt/llama/basalt && uv sync --locked --no-install-project --no-cache
+    ;;
+  requirements)
+    uv pip install --python /opt/llama/basalt/.venv/bin/python --no-cache-dir -r /opt/llama/basalt/requirements.txt
+    ;;
+  *)
+    echo "FATAL basalt venv stage: no .manifest-form in the lane (expected lock|requirements, got '$FORM') - the fetch stage writes it for every basalt lane; a form guess here is the drift this contract forbids"
+    exit 1
+    ;;
+esac
+# --no-cache / --no-cache-dir: keep the stage layer free of the wheel cache.
 chown -R 10001:10001 /opt/uv /opt/llama
 EOF
 
@@ -138,13 +189,15 @@ COPY --from=fetcher --chown=app:app --chmod=755 /tmp/out/infernix /opt/llama/inf
 COPY --link --from=fetcher --chown=10001:10001 --chmod=755 /tmp/out/unsloth /opt/llama/unsloth
 
 # Basalt: MoE engine (jesdga95/basalt, author's linux-x64 release archive:
-# bin/ + serve/ + tools/ + data/ + docs/ + requirements.txt), not a llama.cpp
+# bin/ + serve/ + tools/ + data/ + docs/ + a python manifest - requirements.txt
+# in the release-train form, pyproject.toml + uv.lock in the post-6b1012efdb5a
+# form, plus the fetcher's .manifest-form handoff marker), not a llama.cpp
 # fork. bin/basalt serve reads its config (models, port) from basalt_config.json
 # - supplied per deployment via the mounted /swap-config, not baked here.
 # Nightly mode ships an empty dir (cross-repo lane, no nightly releases).
 # No --chmod here: exec bits ride in from the tarball; the RUN below chmods
-# bin/ specifically. Blanket 755 on the tree would make JSON, docs and
-# requirements.txt executable - noise for anyone auditing the image.
+# bin/ specifically. Blanket 755 on the tree would make JSON, docs and the
+# manifest files executable - noise for anyone auditing the image.
 # --chown numeric: an isolated (--link) layer has no parent filesystem to
 # resolve "app" against, buildkit demands uid:gid (10001 = the app user).
 COPY --link --from=fetcher --chown=10001:10001 /tmp/out/basalt /opt/llama/basalt
@@ -158,8 +211,9 @@ COPY --link --from=fetcher --chown=10001:10001 /tmp/out/basalt /opt/llama/basalt
 # re-runs on content change by design, isolation does not skip verification.
 COPY --link --from=basalt-venv --chown=10001:10001 /opt/uv /opt/uv
 COPY --link --from=basalt-venv --chown=10001:10001 /opt/llama/basalt/.venv /opt/llama/basalt/.venv
-# mkdir: nightly ships an empty basalt lane, and COPY of an empty source dir
-# is a documented no-op that does NOT create the destination - the symlink
+# mkdir: nightly ships the stub-only basalt lane (a dir is always COPYed then);
+# mkdir -p stays as the belt against COPY of an empty source dir being a
+# documented no-op that does NOT create the destination - the symlink
 # dereferences the directory, so the dir must exist independently of the lane.
 # chmod: exec bits for the engine binaries (the gate checks -x); uv/venv trees
 # keep the modes uv set (python launchers, activate scripts).
@@ -171,7 +225,8 @@ RUN mkdir -p /opt/llama/basalt \
 # every NEEDED of the 176 MB engine binary must resolve here, libcuda.so.1
 # exempt (driver library, injected by the container runtime at launch);
 # the standalone interpreter must be self-contained on this base; the venv
-# must import everything serve/ needs (requirements.txt, torch-free by design).
+# must import everything serve/ needs (the author's 9 pins, torch-free by
+# design).
 # Empty lane dir (nightly): the whole gate is skipped with a note, like infernix.
 #
 # The ldd gate cannot be `ldd $BIN | awk '/not found/'` alone. glibc's ldd
@@ -193,12 +248,25 @@ if [ ! -x /opt/llama/basalt/bin/basalt ]; then
     exit 0
 fi
 export LD_LIBRARY_PATH="/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# No /opt/llama/ffmpeg7 here: basalt's NEEDED (objdump-measured: cudart, cublas,
-# cublasLt, stdc++, gcc_s, m, libc) has no libav*, and the ffmpeg7 layer is
-# unpacked further down this stage - referencing it now would point the gate at
-# a directory that does not exist yet (Inkling review). basalt is CUDA-only.
+# No /opt/llama/ffmpeg7 here: basalt's NEEDED has no libav* (pyelftools-measured
+# on the v0.7.3 + nightly-000b22f0ea46 binaries: libcudart.so.13,
+# libcublas.so.13, libcublasLt.so.13, libstdc++, libm, libgcc_s, libc), and the
+# ffmpeg7 layer is unpacked further down this stage - referencing it now would
+# point the gate at a directory that does not exist yet (Inkling review).
+# basalt is CUDA-only.
 # libcuda.so.1 exempt: driver library, injected by the container runtime at
 # launch, absent at build time - the only NEEDED the image cannot provide.
+# ERA NOTE (upstream 6b1012efdb5a..: CMakeLists.txt:85-88 "The CUDA runtime is
+# linked statically everywhere ... a program never needs a cudart library",
+# cmake/cublas.cmake "Nothing links cuBLAS itself"): from that commit the
+# NEEDED table of bin/basalt carries NO CUDA entry at all (builder CI, run
+# 49105822725: libstdc++, libm, libgcc_s, libc, ld-linux only), so the ldd walk
+# below - which only sees NEEDED - goes blind exactly where the engine is CUDA.
+# Two era-proof probes join it: the .nv_fatbin section (device code is embedded
+# in the ELF, invisible to ldd under static cudart) and the presence of the
+# dlopen target on the runtime search path (cuBLAS is reached by
+# dlopen("libcublas.so.<CUDA major>", src/platform/cublas_library.cpp), never
+# by a NEEDED entry, so no ldd form can ever check it).
 # e_machine (ELF offset 18, little-endian u16) in hex: x86-64 = 0x003e.
 # The compare accepts every od -tx2 width: GNU coreutils prints a 2-byte unit
 # zero-padded to 4 digits ('003e'), busybox strips leading zeros ('3e') - both
@@ -217,8 +285,54 @@ for B in basalt basalt-vision; do
         printf '%s\n' "$ldd_out" | grep "not found"
         exit 1
     fi
+    # .nv_fatbin scan, coreutils-only: readelf lives in binutils and binutils
+    # is not a measured fact on this base (the gates here run on od/awk/dd,
+    # coreutils is what the base provably ships), so the section table is
+    # parsed by hand. ELF64: e_shoff at 0x28 (u64 LE), e_shnum at 0x3c (u16),
+    # e_shstrndx at 0x3e (u16), entries are 64 bytes; the shstrndx-th entry's
+    # sh_offset at +0x18 / sh_size at +0x20 locate the section-name string
+    # table; tr turns the NUL-separated names into lines, grep -qxF decides.
+    # Fails CLOSED: non-ELF magic, a section-header-table-less ELF (a fully
+    # stripped binary carries no proof of device code) and a name-less scan
+    # each die naming the binary. Measured green on all four shipping bins
+    # (v0.7.3 + nightly-000b22f0ea46, basalt + basalt-vision; fatbin 191.5 MB /
+    # 194.6 MB / 531 KB / 543 KB, pyelftools cross-check).
+    magic=$(od -An -N4 -tx1 "$BIN" | tr -d ' \n')
+    [ "$magic" = "7f454c46" ] || { echo "FATAL basalt fatbin gate: $B is not an ELF (magic=$magic)"; exit 1; }
+    shoff=$(od -An -j40 -N8 --endian=little -tu8 "$BIN" | tr -d ' \n')
+    shnum=$(od -An -j60 -N2 --endian=little -tu2 "$BIN" | tr -d ' \n')
+    shstrndx=$(od -An -j62 -N2 --endian=little -tu2 "$BIN" | tr -d ' \n')
+    if [ "${shoff:-0}" -le 0 ] 2>/dev/null || [ "${shnum:-0}" -le 0 ] 2>/dev/null || [ "${shstrndx:-0}" -le 0 ] 2>/dev/null; then
+        echo "FATAL basalt fatbin gate: $B carries no usable section header table (shoff=$shoff shnum=$shnum shstrndx=$shstrndx) - device code cannot be proven, refusing"
+        exit 1
+    fi
+    ent=$((shoff + shstrndx * 64))
+    str_off=$(od -An -j$((ent + 24)) -N8 --endian=little -tu8 "$BIN" | tr -d ' \n')
+    str_sz=$(od -An -j$((ent + 32)) -N8 --endian=little -tu8 "$BIN" | tr -d ' \n')
+    if ! dd if="$BIN" bs=1 skip="$str_off" count="$str_sz" 2>/dev/null | tr '\0' '\n' | grep -qxF '.nv_fatbin'; then
+        echo "FATAL basalt fatbin gate: $B has no .nv_fatbin section - a CUDA build embeds device code there; a CPU-only build of this tree carries none, and under static cudart ldd cannot tell the two apart"
+        exit 1
+    fi
 done
-echo "basalt ABI gate ok (basalt + basalt-vision; x86-64 e_machine asserted; libcuda.so.1 exempt)"
+# The dlopen blind spot, closed on the file side: the engine opens cuBLAS at
+# the first call through the system loader (cublas_library.cpp builds the name
+# as "libcublas.so." + CUDA major; a CUDA 13 build opens libcublas.so.13), so
+# the soname must exist on the search path the container runs with - here the
+# export above, in the runtime ENV LD_LIBRARY_PATH (bottom of this stage).
+# What this probe does NOT catch, by construction: dlopen() SUCCESS (a libcublas
+# with a glibc newer than this base opens the file, then dies on symbols -
+# invisible at build time), SASS COVERAGE (.nv_fatbin proves device code
+# exists, not that it carries sm_120 SASS - that reading needs cuobjdump, not
+# shipped in the CUDA runtime base; the builder's device-code/arch gate is the
+# compile-side half), and the driver side (libcuda.so.1 exists only at launch).
+CUBLAS=""
+for D in $(printf '%s' "$LD_LIBRARY_PATH" | tr ':' ' '); do
+    for F in "$D"/libcublas.so.13*; do
+        [ -e "$F" ] && CUBLAS="$F"
+    done
+done
+[ -n "$CUBLAS" ] || { echo "FATAL basalt cuBLAS gate: no libcublas.so.13* on LD_LIBRARY_PATH ($LD_LIBRARY_PATH) - the engine dlopens it at the first cuBLAS call, and a runtime dlopen failure is invisible to every build-time ldd"; exit 1; }
+echo "basalt ABI gate ok (basalt + basalt-vision; x86-64 e_machine asserted; libcuda.so.1 exempt; .nv_fatbin present; $CUBLAS visible on the runtime search path)"
 # Same capture form as the engine gates above (the file is an x86-64
 # python-build-standalone interpreter, so ldd's exit code is the signal here,
 # not the awk on a NEEDED table: a broken interpreter prints nothing and must
@@ -227,9 +341,28 @@ ldd_py=$(ldd /opt/venv/bin/python 2>&1) || { echo "standalone python arch/ldd ga
 printf '%s\n' "$ldd_py" | awk '/not found/{print $1}' | grep . && { echo "standalone python gate failed: see not-found above"; exit 1; } || true
 /opt/venv/bin/python -c "import sys; print('python', sys.version.split()[0], 'venv gate ok')"
 # ssl + sqlite3 are the python-build-standalone classics (libssl/libffi not
-# self-contained on a new base); the nine are requirements.txt's runtime set.
+# self-contained on a new base); the nine below are the author's runtime set
+# in BOTH forms (requirements.txt's 9 pins == pyproject.toml's 9 project
+# dependencies, measured byte-identical on 13.12), and in lock form uv.lock
+# pins every one of them (measured: a uv 0.5.9 --locked sync of the red-ref
+# pair imports every module below, rc 0). If upstream ever drops a module
+# from the manifest, this line goes red on the import, not on a guess.
 /opt/venv/bin/python -c "import ssl, sqlite3, numpy, jinja2, markupsafe, regex, yaml, tqdm, PIL, pypdf, psutil; print('basalt venv imports ok')"
-/opt/venv/bin/python -c "import sys; assert sys.version_info[:2] >= (3, 10), 'serve/ needs py>=3.10'"
+# Interpreter floor: lock form carries the author's OWN number - requires-python
+# in pyproject.toml (measured ">=3.12" at the red ref, upstream a9c553b19416
+# "serve: require Python 3.12") - so compare the venv that was built against
+# the floor parsed from the shipped file. A pyproject present but with no
+# parsable floor is FATAL: silence here would ship an old interpreter green.
+# Requirements form ships no pyproject (its 3.12 floor is a commit-message
+# claim, not a shipped file) - the documented serve/ 3.10 floor stays.
+if [ -f /opt/llama/basalt/pyproject.toml ]; then
+    floor=$(sed -n 's/^requires-python[[:space:]]*=[[:space:]]*">=\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' /opt/llama/basalt/pyproject.toml | head -1)
+    [ -n "$floor" ] || { echo "FATAL basalt python gate: pyproject.toml present, no parsable requires-python floor"; exit 1; }
+    /opt/venv/bin/python -c "import sys; v='%d.%d' % sys.version_info[:2]; sys.exit(0 if tuple(map(int, v.split('.'))) >= tuple(map(int, '$floor'.split('.'))) else 1)" || { echo "basalt python gate failed: venv interpreter below requires-python $floor"; exit 1; }
+    /opt/venv/bin/python -c "import sys; print('venv python %d.%d satisfies requires-python >=%s' % (sys.version_info[0], sys.version_info[1], '$floor'))"
+else
+    /opt/venv/bin/python -c "import sys; assert sys.version_info[:2] >= (3, 10), 'serve/ needs py>=3.10'"
+fi
 EOF
 
 # Unsloth ABI gate (same doctrine as the basalt gate): every NEEDED of the
