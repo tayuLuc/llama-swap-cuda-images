@@ -77,6 +77,12 @@ ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
 # runtime image COPYs /opt/uv and /opt/llama/basalt/.venv out of here, never
 # the tree. The cost is build-time layer bytes, not image bytes.
 COPY --from=fetcher /tmp/out/basalt /opt/llama/basalt
+# The manifest-form handoff, by name, OUTSIDE the lane tree: the lane COPY above
+# publishes the author's tree as-is, and a marker written into it would ship in
+# the image. A named COPY of a file the fetch stage did not write fails the
+# build here with docker naming the path - that is the fail-closed direction,
+# the reader's own FATAL below stays for a marker that exists and is garbage.
+COPY --from=fetcher /tmp/handoff/basalt.manifest-form /tmp/handoff/basalt.manifest-form
 # Quoted heredoc: zero escaping, and the builder does NOT expand $vars - the
 # shell sees them all. ARG PYTHON_VERSION arrives as env; runtime vars
 # ($(...), $1) stay the shell's. Unquoted heredoc would eat the runtime ones.
@@ -90,9 +96,10 @@ PYROOT=$(ls -d /opt/uv/python/cpython-${PYTHON_VERSION}.* | head -1)
 # and whatever path resolution the author's launcher uses, the venv is real at
 # the documented location - pyvenv.cfg sits next to bin/python there.
 uv venv --python "$PYROOT/bin/python${PYTHON_VERSION}" /opt/llama/basalt/.venv
-# Install by the form the fetch stage DETECTED (.manifest-form; the fetcher
-# fails the lane when a tree carries neither form, so a missing/garbage marker
-# here means a broken handoff, not an unknown lane state - FATAL, no guessing):
+# Install by the form the fetch stage DETECTED (basalt.manifest-form, handoff
+# file at /tmp/handoff, copied by name above; the fetcher fails the lane when a
+# tree carries neither form, so a missing/garbage marker here means a broken
+# handoff, not an unknown lane state - FATAL, no guessing):
 #  - lock: uv sync resolves the project at the CWD /opt/llama/basalt and
 #    installs into .venv THERE - the same final-path venv built above - so
 #    bin/basalt serve finds the pins where the author documented them.
@@ -107,17 +114,25 @@ uv venv --python "$PYROOT/bin/python${PYTHON_VERSION}" /opt/llama/basalt/.venv
 #    table building the tree's shell into the venv.
 #  - requirements: the author's flat pin file, pip semantics - the venv built
 #    at the final path above, exactly as this stage shipped for a year.
-FORM=$(cat /opt/llama/basalt/.manifest-form 2>/dev/null || echo missing)
+# manifest-form-gate:begin
+# HANDOFF_MARKER is overridable so scripts/test-abi-gate-collateral.sh can point
+# this reader at a file it just wrote; the default is the image path.
+HANDOFF_MARKER=${HANDOFF_MARKER:-/tmp/handoff/basalt.manifest-form}
+FORM=$(cat "$HANDOFF_MARKER" 2>/dev/null || echo missing)
+case "$FORM" in
+  lock|requirements) ;;
+  *)
+    echo "FATAL basalt venv stage: no .manifest-form in the lane (expected lock|requirements, got '$FORM') - the fetch stage writes it for every basalt lane; a form guess here is the drift this contract forbids"
+    exit 1
+    ;;
+esac
+# manifest-form-gate:end
 case "$FORM" in
   lock)
     cd /opt/llama/basalt && uv sync --locked --no-install-project --no-cache
     ;;
   requirements)
     uv pip install --python /opt/llama/basalt/.venv/bin/python --no-cache-dir -r /opt/llama/basalt/requirements.txt
-    ;;
-  *)
-    echo "FATAL basalt venv stage: no .manifest-form in the lane (expected lock|requirements, got '$FORM') - the fetch stage writes it for every basalt lane; a form guess here is the drift this contract forbids"
-    exit 1
     ;;
 esac
 # --no-cache / --no-cache-dir: keep the stage layer free of the wheel cache.
@@ -191,8 +206,10 @@ COPY --link --from=fetcher --chown=10001:10001 --chmod=755 /tmp/out/unsloth /opt
 # Basalt: MoE engine (jesdga95/basalt, author's linux-x64 release archive:
 # bin/ + serve/ + tools/ + data/ + docs/ + a python manifest - requirements.txt
 # in the release-train form, pyproject.toml + uv.lock in the post-6b1012efdb5a
-# form, plus the fetcher's .manifest-form handoff marker), not a llama.cpp
-# fork. bin/basalt serve reads its config (models, port) from basalt_config.json
+# form) - the fetcher's manifest-form handoff marker is NOT in this tree, it
+# rides the named /tmp/handoff COPY in the venv stage above, so the published
+# image carries the author's files and nothing of ours. bin/basalt serve reads
+# its config (models, port) from basalt_config.json
 # - supplied per deployment via the mounted /swap-config, not baked here.
 # Nightly mode ships an empty dir (cross-repo lane, no nightly releases).
 # No --chmod here: exec bits ride in from the tarball; the RUN below chmods
@@ -285,34 +302,191 @@ for B in basalt basalt-vision; do
         printf '%s\n' "$ldd_out" | grep "not found"
         exit 1
     fi
-    # .nv_fatbin scan, coreutils-only: readelf lives in binutils and binutils
+    # .nv_fatbin gate, coreutils-only: readelf lives in binutils and binutils
     # is not a measured fact on this base (the gates here run on od/awk/dd,
     # coreutils is what the base provably ships), so the section table is
-    # parsed by hand. ELF64: e_shoff at 0x28 (u64 LE), e_shnum at 0x3c (u16),
-    # e_shstrndx at 0x3e (u16), entries are 64 bytes; the shstrndx-th entry's
-    # sh_offset at +0x18 / sh_size at +0x20 locate the section-name string
-    # table; tr turns the NUL-separated names into lines, grep -qxF decides.
-    # Fails CLOSED: non-ELF magic, a section-header-table-less ELF (a fully
-    # stripped binary carries no proof of device code) and a name-less scan
-    # each die naming the binary. Measured green on all four shipping bins
+    # parsed by hand. ELF64 words: e_ident[EI_CLASS] at 4 and [EI_DATA] at 5,
+    # e_shoff at 40 (u64 LE), e_shentsize at 58, e_shnum at 60, e_shstrndx at
+    # 62 (u16); entries are 64 bytes: sh_name at +0, sh_type at +4, sh_offset
+    # at +24, sh_size at +32, sh_link at +40; the shstrndx-th entry's sh_offset
+    # / sh_size locate the section-name string table.
+    # THIS IS A SECTION-TABLE WALK, NOT A NAME-POOL GREP: every entry is read,
+    # its sh_name is RESOLVED against the pool, and the match must be the name
+    # .nv_fatbin with sh_type == SHT_PROGBITS (1) and sh_size > 0; then the
+    # section's own bytes are read. elf.h, opened this session (gh api
+    # contents): SHT_NULL 0, SHT_PROGBITS 1, SHT_STRTAB 3, SHT_NOBITS 8,
+    # SHN_UNDEF 0, SHN_XINDEX 0xffff (ziglibc inc/linux/elf.h:88-94, mirrored
+    # by picotool elf/elf.h:25-27). PROGBITS is 1, not 7: 7 is SHT_NOTE
+    # (torvalds/linux include/uapi/linux/elf.h:281 SHT_PROGBITS 1, :287 SHT_NOTE
+    # 7, :289 SHT_REL 9 - opened this session, gh api contents).
+    # The pool is a string table of names that
+    # outlive their sections, and a name carries no size - measured
+    # (scripts/test-fatbin-gate.sh, 9-case corpus): the PR #23 scan
+    # `dd shstrtab | tr '\0' '\n' | grep -qxF .nv_fatbin` returned rc 0 on a
+    # sh_size=0 section, on a section whose bytes are 80 bytes of junk, on a
+    # NOBITS section, on a name with no section at all, on an objcopy-removed
+    # section and on a tree with no device code, and rc 1 FATAL on two LEGAL
+    # ELFs (e_shnum == 0 extended numbering, e_shstrndx == SHN_XINDEX).
+    # Extended numbering is resolved the way readelf does it: e_shnum == 0 means
+    # the real count is shdr[0].sh_size, e_shstrndx == 0xffff (SHN_XINDEX) means
+    # the real index is shdr[0].sh_link - a big shipped binary is allowed to use
+    # the escape values, that is not a defect.
+    # Fails CLOSED, loudly, naming the binary and the header words it read:
+    # non-ELF magic, a non-ELF64 / non-little-endian file (the walk reads
+    # ELF64 LE words and would parse garbage green), a missing, non-numeric or
+    # out-of-file-bounds section header table, an shstrndx that is not a
+    # section, a shstrtab that runs past the file end, a named section that is
+    # not PROGBITS, a zero-size section, and a section whose bytes run past the
+    # file end. An unparseable file never exits 0. Measured green on all four
+    # shipping bins
     # (v0.7.3 + nightly-000b22f0ea46, basalt + basalt-vision; fatbin 191.5 MB /
-    # 194.6 MB / 531 KB / 543 KB, pyelftools cross-check).
+    # 194.6 MB / 531 KB / 543 KB, pyelftools cross-check - those sizes are
+    # sh_size of this section, the same field the walk now requires; the walk's
+    # own numbers print in the OK line below, measured on the shipping bins by
+    # every PR build of this file).
+    # fatbin-gate:begin
+    # scripts/test-fatbin-gate.sh extracts the lines between this marker and
+    # the closing marker of the same name and runs them per case file, so the
+    # harness tests THIS code and cannot drift from it. Needs $B (name) + $BIN.
     magic=$(od -An -N4 -tx1 "$BIN" | tr -d ' \n')
     [ "$magic" = "7f454c46" ] || { echo "FATAL basalt fatbin gate: $B is not an ELF (magic=$magic)"; exit 1; }
-    shoff=$(od -An -j40 -N8 --endian=little -tu8 "$BIN" | tr -d ' \n')
-    shnum=$(od -An -j60 -N2 --endian=little -tu2 "$BIN" | tr -d ' \n')
-    shstrndx=$(od -An -j62 -N2 --endian=little -tu2 "$BIN" | tr -d ' \n')
-    if [ "${shoff:-0}" -le 0 ] 2>/dev/null || [ "${shnum:-0}" -le 0 ] 2>/dev/null || [ "${shstrndx:-0}" -le 0 ] 2>/dev/null; then
-        echo "FATAL basalt fatbin gate: $B carries no usable section header table (shoff=$shoff shnum=$shnum shstrndx=$shstrndx) - device code cannot be proven, refusing"
+    # Every word below is read through `| tr -d ' \n'`, so a failed od leaves
+    # the variable EMPTY (measured: GNU coreutils 9.12 od exits 1 and prints
+    # nothing when -j skips past the file end; the pipeline tail hides its rc,
+    # which is also why `set -e` cannot be the guard here). The digit check
+    # below is the guard, and every file size is checked against the file.
+    e_class=$(od -An -j4 -N1 -tu1 "$BIN" 2>/dev/null | tr -d ' \n')
+    e_data=$(od -An -j5 -N1 -tu1 "$BIN" 2>/dev/null | tr -d ' \n')
+    if [ "$e_class" != "2" ] || [ "$e_data" != "1" ]; then
+        echo "FATAL basalt fatbin gate: $B is not a little-endian ELF64 (e_ident[EI_CLASS]=$e_class e_ident[EI_DATA]=$e_data, expected 2/1) - the walk reads ELF64 little-endian words, device code cannot be proven, refusing"
         exit 1
     fi
-    ent=$((shoff + shstrndx * 64))
-    str_off=$(od -An -j$((ent + 24)) -N8 --endian=little -tu8 "$BIN" | tr -d ' \n')
-    str_sz=$(od -An -j$((ent + 32)) -N8 --endian=little -tu8 "$BIN" | tr -d ' \n')
-    if ! dd if="$BIN" bs=1 skip="$str_off" count="$str_sz" 2>/dev/null | tr '\0' '\n' | grep -qxF '.nv_fatbin'; then
+    fsz=$(wc -c < "$BIN" | tr -d ' ')
+    shoff=$(od -An -j40 -N8 --endian=little -tu8 "$BIN" 2>/dev/null | tr -d ' \n')
+    shentsize=$(od -An -j58 -N2 --endian=little -tu2 "$BIN" 2>/dev/null | tr -d ' \n')
+    shnum=$(od -An -j60 -N2 --endian=little -tu2 "$BIN" 2>/dev/null | tr -d ' \n')
+    shstrndx=$(od -An -j62 -N2 --endian=little -tu2 "$BIN" 2>/dev/null | tr -d ' \n')
+    hdrwords="e_shoff=$shoff e_shentsize=$shentsize e_shnum=$shnum e_shstrndx=$shstrndx filesize=$fsz"
+    for W in "$shoff" "$shentsize" "$shnum" "$shstrndx" "$fsz"; do
+        case "$W" in
+            ''|*[!0-9]*)
+                echo "FATAL basalt fatbin gate: $B section table unreadable / out of bounds (read: $hdrwords) - device code cannot be proven, refusing"
+                exit 1
+                ;;
+        esac
+    done
+    [ "$shentsize" = "64" ] || { echo "FATAL basalt fatbin gate: $B has e_shentsize=$shentsize, not the 64 of Elf64_Shdr this walk reads ($hdrwords) - device code cannot be proven, refusing"; exit 1; }
+    # The table must sit inside the file; shnum is then bounded by the bytes
+    # left for it, so no arithmetic overflow on a hostile u64 shdr[0].sh_size.
+    if [ "$shoff" -le 0 ] || [ "$shoff" -ge "$fsz" ] || [ $((shoff + 64)) -gt "$fsz" ]; then
+        echo "FATAL basalt fatbin gate: $B section table unreadable / out of bounds (read: $hdrwords) - a fully stripped binary carries no proof of device code, refusing"
+        exit 1
+    fi
+    # ELF64 extended numbering (elf.h: SHN_UNDEF count and SHN_XINDEX live in
+    # the first section header). readelf does the same two substitutions.
+    sec0_size=$(od -An -j$((shoff + 32)) -N8 --endian=little -tu8 "$BIN" 2>/dev/null | tr -d ' \n')
+    sec0_link=$(od -An -j$((shoff + 40)) -N4 --endian=little -tu4 "$BIN" 2>/dev/null | tr -d ' \n')
+    for W in "$sec0_size" "$sec0_link"; do
+        case "$W" in
+            ''|*[!0-9]*)
+                echo "FATAL basalt fatbin gate: $B section table unreadable / out of bounds (read: $hdrwords shdr[0].sh_size=$sec0_size shdr[0].sh_link=$sec0_link) - device code cannot be proven, refusing"
+                exit 1
+                ;;
+        esac
+    done
+    [ "$shnum" != "0" ] || shnum="$sec0_size"
+    [ "$shstrndx" != "65535" ] || shstrndx="$sec0_link"
+    max_shnum=$(( (fsz - shoff) / 64 ))
+    if [ "$shnum" -le 0 ] || [ "$shnum" -gt "$max_shnum" ] || [ "$shstrndx" -ge "$shnum" ]; then
+        echo "FATAL basalt fatbin gate: $B section table unreadable / out of bounds (read: $hdrwords resolved: shnum=$shnum shstrndx=$shstrndx max_shnum=$max_shnum) - device code cannot be proven, refusing"
+        exit 1
+    fi
+    str_base=$((shoff + shstrndx * 64))
+    str_off=$(od -An -j$((str_base + 24)) -N8 --endian=little -tu8 "$BIN" 2>/dev/null | tr -d ' \n')
+    str_sz=$(od -An -j$((str_base + 32)) -N8 --endian=little -tu8 "$BIN" 2>/dev/null | tr -d ' \n')
+    case "$str_off$str_sz" in
+        ''|*[!0-9]*)
+            echo "FATAL basalt fatbin gate: $B section table unreadable / out of bounds (read: $hdrwords shstrndx=$shstrndx sh_offset=$str_off sh_size=$str_sz) - device code cannot be proven, refusing"
+            exit 1
+            ;;
+    esac
+    if [ "$str_sz" -le 0 ] || [ "$str_off" -ge "$fsz" ] || [ "$str_sz" -gt $((fsz - str_off)) ]; then
+        echo "FATAL basalt fatbin gate: $B section table unreadable / out of bounds (read: $hdrwords shstrndx=$shstrndx sh_offset=$str_off sh_size=$str_sz filesize=$fsz) - the section-name string table runs past the file, refusing"
+        exit 1
+    fi
+    i=0
+    found=0
+    while [ "$i" -lt "$shnum" ]; do
+        ent=$((shoff + i * 64))
+        sh_name=$(od -An -j"$ent" -N4 --endian=little -tu4 "$BIN" 2>/dev/null | tr -d ' \n')
+        sh_type=$(od -An -j$((ent + 4)) -N4 --endian=little -tu4 "$BIN" 2>/dev/null | tr -d ' \n')
+        sh_off=$(od -An -j$((ent + 24)) -N8 --endian=little -tu8 "$BIN" 2>/dev/null | tr -d ' \n')
+        sh_size=$(od -An -j$((ent + 32)) -N8 --endian=little -tu8 "$BIN" 2>/dev/null | tr -d ' \n')
+        case "$sh_name$sh_type$sh_off$sh_size" in
+            ''|*[!0-9]*)
+                echo "FATAL basalt fatbin gate: $B section table unreadable / out of bounds (section $i of $shnum read: sh_name=$sh_name sh_type=$sh_type sh_offset=$sh_off sh_size=$sh_size; $hdrwords) - device code cannot be proven, refusing"
+                exit 1
+                ;;
+        esac
+        # The name is an offset into the pool; out of the pool means "not our
+        # section", 32 bytes is the read window (.nv_fatbin is 10 + NUL).
+        name=""
+        if [ "$sh_name" -lt "$str_sz" ]; then
+            name=$(dd if="$BIN" bs=1 skip=$((str_off + sh_name)) count=32 2>/dev/null | tr '\0' '\n' | head -n1)
+        fi
+        if [ "$name" = ".nv_fatbin" ]; then
+            if [ "$sh_type" != "1" ]; then
+                echo "FATAL basalt fatbin gate: $B has a .nv_fatbin section (index $i) with sh_type=$sh_type, not SHT_PROGBITS(1) - a named section that is not file-backed content (SHT_NOBITS(8) is named and sized and carries no bytes at all) proves no device code, refusing"
+                exit 1
+            fi
+            if [ "$sh_size" -le 0 ]; then
+                echo "FATAL basalt fatbin gate: $B has a .nv_fatbin section (index $i) with sh_size=$sh_size - the name is real, the bytes are not: no device code, refusing"
+                exit 1
+            fi
+            if [ "$sh_off" -ge "$fsz" ] || [ "$sh_size" -gt $((fsz - sh_off)) ]; then
+                echo "FATAL basalt fatbin gate: $B section table unreadable / out of bounds (.nv_fatbin index $i sh_offset=$sh_off sh_size=$sh_size filesize=$fsz) - the section runs past the file, refusing"
+                exit 1
+            fi
+            head16=$(od -An -j"$sh_off" -N16 -tx1 "$BIN" 2>/dev/null | tr -d ' \n')
+            if [ "${#head16}" -lt 8 ]; then
+                echo "FATAL basalt fatbin gate: $B .nv_fatbin (index $i, sh_size=$sh_size) at sh_offset=$sh_off yields '$head16' - fewer than 4 readable bytes, device code cannot be proven, refusing"
+                exit 1
+            fi
+            # The content witness, PRINTED not asserted: the section's first 16
+            # bytes in hex ride in the OK line, so every build of this image
+            # records what the section actually starts with, and the day the
+            # content check is worth asserting the number is already on record.
+            # Why not asserted here, in this PR: the constant family is
+            # documented - CUDA's include/fatbinary.h:61 `#define FATBIN_MAGIC
+            # 0xBA55ED50` (struct fatBinaryHeader { u32 magic; u16 version;
+            # u16 headerSize; u64 fatSize; }, the container header; mirrored by
+            # Mesa src/nouveau/cubin/nv_fatbin_defs.h:12
+            # `#define NV_FATBIN_HEADER_MAGIC 0xBA55ED50`), and the host-side
+            # section begins with the __fatBinC_Wrapper_t whose magic is
+            # 0x466243B1 (lupine lupine_fatbin.h:6-15,46) with its `data`
+            # pointer aimed at that container - but WHICH of the two sits at
+            # sh_offset is a placement claim this build has not measured: the
+            # node probe that would have read it off the shipping binary was
+            # refused. Asserting an unmeasured constant is how a gate starts
+            # lying, so the gate prints, the CI log measures, and the assert
+            # lands in the follow-up on the value this line prints.
+            # KNOWN BOUNDARY, stated as a measurement: a .nv_fatbin section
+            # with a real name, SHT_PROGBITS and a real sh_size whose BYTES are
+            # junk passes this gate (fixture 03_fatbin_garbage: 80 bytes of
+            # "NOTAFATBIN", rc 0). Name + type + size is a section-existence
+            # proof, not a content proof; the first16 field is what makes the
+            # junk visible in the log instead of invisible in the image.
+            echo "basalt fatbin gate ok: $B .nv_fatbin section index $i sh_type=$sh_type sh_size=$sh_size sh_offset=$sh_off first16=$head16"
+            found=1
+            break
+        fi
+        i=$((i + 1))
+    done
+    if [ "$found" != "1" ]; then
         echo "FATAL basalt fatbin gate: $B has no .nv_fatbin section - a CUDA build embeds device code there; a CPU-only build of this tree carries none, and under static cudart ldd cannot tell the two apart"
         exit 1
     fi
+    # fatbin-gate:end
 done
 # The dlopen blind spot, closed on the file side: the engine opens cuBLAS at
 # the first call through the system loader (cublas_library.cpp builds the name
@@ -325,14 +499,42 @@ done
 # exists, not that it carries sm_120 SASS - that reading needs cuobjdump, not
 # shipped in the CUDA runtime base; the builder's device-code/arch gate is the
 # compile-side half), and the driver side (libcuda.so.1 exists only at launch).
+# cublas-gate:begin
 CUBLAS=""
-for D in $(printf '%s' "$LD_LIBRARY_PATH" | tr ':' ' '); do
+# ':'-separated search path, split POSIX-style. The merged loop was
+# `for D in $(printf '%s' "$LD_LIBRARY_PATH" | tr ':' ' ')`: word splitting
+# turns one path containing a space into two paths (measured: an entry
+# '<tmp>/cublas probe/lib' became '<tmp>/cublas' + 'probe/lib', old loop rc 1
+# with libcublas.so.13 sitting in the first one), and every entry is
+# glob-expanded by that unquoted command substitution before the body sees it.
+# No bash here: this heredoc carries no SHELL directive, /bin/sh is dash, dash
+# has no arrays - the positional parameters ARE the array. set -f stops
+# pathname expansion, IFS=':' makes ':' the only split character, "$@" keeps
+# each field whole. A ':' cannot occur inside a search path (it is the
+# separator), so the split loses nothing.
+# if/fi, not `[ -e "$F" ] && CUBLAS=...`: a failing LAST command of a for-body
+# becomes the loop's exit status, and whether `set -e` then takes the compound
+# command is a corner POSIX leaves to the shell (measured here, dash 0.5.10.2,
+# LD_LIBRARY_PATH ending in a directory with no match: rc 0, OK line printed -
+# the AND-list's failing test is exempt from errexit). if/fi has status 0 by
+# construction, so this gate's rc never depends on that corner.
+set -f
+OLD_IFS=$IFS
+IFS=':'
+# shellcheck disable=SC2086  # the IFS split is the point of this line
+set -- $LD_LIBRARY_PATH
+IFS=$OLD_IFS
+set +f
+for D in "$@"; do
     for F in "$D"/libcublas.so.13*; do
-        [ -e "$F" ] && CUBLAS="$F"
+        if [ -e "$F" ]; then CUBLAS="$F"; fi
     done
 done
 [ -n "$CUBLAS" ] || { echo "FATAL basalt cuBLAS gate: no libcublas.so.13* on LD_LIBRARY_PATH ($LD_LIBRARY_PATH) - the engine dlopens it at the first cuBLAS call, and a runtime dlopen failure is invisible to every build-time ldd"; exit 1; }
+# The evidence line is inside the block: the harness asserts the green run names
+# the file it found, so a block that goes green silently cannot pass.
 echo "basalt ABI gate ok (basalt + basalt-vision; x86-64 e_machine asserted; libcuda.so.1 exempt; .nv_fatbin present; $CUBLAS visible on the runtime search path)"
+# cublas-gate:end
 # Same capture form as the engine gates above (the file is an x86-64
 # python-build-standalone interpreter, so ldd's exit code is the signal here,
 # not the awk on a NEEDED table: a broken interpreter prints nothing and must
@@ -348,21 +550,93 @@ printf '%s\n' "$ldd_py" | awk '/not found/{print $1}' | grep . && { echo "standa
 # pair imports every module below, rc 0). If upstream ever drops a module
 # from the manifest, this line goes red on the import, not on a guess.
 /opt/venv/bin/python -c "import ssl, sqlite3, numpy, jinja2, markupsafe, regex, yaml, tqdm, PIL, pypdf, psutil; print('basalt venv imports ok')"
+# python-floor-gate:begin
 # Interpreter floor: lock form carries the author's OWN number - requires-python
 # in pyproject.toml (measured ">=3.12" at the red ref, upstream a9c553b19416
-# "serve: require Python 3.12") - so compare the venv that was built against
-# the floor parsed from the shipped file. A pyproject present but with no
-# parsable floor is FATAL: silence here would ship an old interpreter green.
+# "serve: require Python 3.12") - so the venv interpreter is compared against
+# the floor parsed from the shipped file. A pyproject present with no parsable
+# floor is FATAL: silence here would ship an old interpreter green.
 # Requirements form ships no pyproject (its 3.12 floor is a commit-message
 # claim, not a shipped file) - the documented serve/ 3.10 floor stays.
-if [ -f /opt/llama/basalt/pyproject.toml ]; then
-    floor=$(sed -n 's/^requires-python[[:space:]]*=[[:space:]]*">=\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' /opt/llama/basalt/pyproject.toml | head -1)
-    [ -n "$floor" ] || { echo "FATAL basalt python gate: pyproject.toml present, no parsable requires-python floor"; exit 1; }
-    /opt/venv/bin/python -c "import sys; v='%d.%d' % sys.version_info[:2]; sys.exit(0 if tuple(map(int, v.split('.'))) >= tuple(map(int, '$floor'.split('.'))) else 1)" || { echo "basalt python gate failed: venv interpreter below requires-python $floor"; exit 1; }
-    /opt/venv/bin/python -c "import sys; print('venv python %d.%d satisfies requires-python >=%s' % (sys.version_info[0], sys.version_info[1], '$floor'))"
+# The floor is read by tomllib in the venv python, not by sed: the merged sed
+# was `s/^requires-python[[:space:]]*=[[:space:]]*">=\([0-9]*\.[0-9]*\).*/\1/p`,
+# which (measured, scripts/test-abi-gate-collateral.sh) read NO floor from
+# `requires-python = '>=3.12'` (single quote), from an indented key, from
+# `>=3.12` in single quotes, and from `~=3.12`, so those FATALed a build with a
+# green venv (false red); and it took the FIRST match anywhere in the file
+# (false green: a `[tool.ruff] requires-python = ">=3.9"` above `[project]`
+# became the floor), collapsed `>=3.13.1` to `3.13` and then passed a 3.13.0
+# venv (patch level invisible), and turned `~=3.12` into a `>=3.12` claim.
+# tomllib sees [project].requires-python and nothing else, quotes and
+# whitespace included, and the comparison runs in the venv python at full
+# patch level. BASALT_TOML / BASALT_PY exist so the harness can run THIS block
+# against fixture manifests and a local python; the defaults are the image
+# paths.
+BASALT_TOML=${BASALT_TOML:-/opt/llama/basalt/pyproject.toml}
+BASALT_PY=${BASALT_PY:-/opt/venv/bin/python}
+if [ -f "$BASALT_TOML" ]; then
+    floor_rc=0
+    pyout=$("$BASALT_PY" - "$BASALT_TOML" <<'PYFLOOR'
+import re, sys, tomllib
+# Line 1 of stdout = the floor (the shell echoes it in its own messages);
+# line 2 = the OK line, printed only when every specifier holds. rc: 0 ok,
+# 1 venv below the floor, 2 no [project].requires-python, 3 TOML unreadable,
+# 4 a specifier this gate does not implement (fail CLOSED, never a guess).
+try:
+    with open(sys.argv[1], "rb") as fh:
+        data = tomllib.load(fh)
+except Exception as exc:
+    print("tomllib: " + type(exc).__name__, file=sys.stderr)
+    raise SystemExit(3)
+proj = data.get("project")
+spec = proj.get("requires-python") if isinstance(proj, dict) else None
+if not isinstance(spec, str) or not spec.strip():
+    raise SystemExit(2)
+spec = spec.strip()
+print(spec)
+v = sys.version_info[:3]
+def key(text):
+    return tuple(int(p) for p in re.findall(r"\d+", text))
+def pad(pair, n):
+    return pair + (0,) * (n - len(pair))
+def ge(a, b):
+    n = max(len(a), len(b)); a, b = pad(a, n), pad(b, n)
+    return a >= b
+def eq(a, b):
+    n = max(len(a), len(b)); return pad(a, n) == pad(b, n)
+for item in (part.strip() for part in spec.split(",")):
+    m = re.fullmatch(r"(>=|~=|==|<=|!=|<|>)?\s*([0-9][0-9A-Za-z.\-+]*)", item)
+    if not m:
+        print("specifier '" + item + "' is not implemented by this gate", file=sys.stderr)
+        raise SystemExit(4)
+    op, want = m.group(1) or "==", key(m.group(2))
+    if op == ">=" and not ge(v, want): raise SystemExit(1)
+    if op == ">" and not (ge(v, want) and not eq(v, want)): raise SystemExit(1)
+    if op == "==" and not eq(v, want): raise SystemExit(1)
+    if op == "!=" and eq(v, want): raise SystemExit(1)
+    if op == "<=" and not ge(want, v): raise SystemExit(1)
+    if op == "<" and not (ge(want, v) and not eq(v, want)): raise SystemExit(1)
+    # ~=X.Y[.Z]: at least X.Y[.Z] and the same prefix before its last part.
+    # `==` here is exact on the padded tuple, not PEP 440 prefix matching: a
+    # manifest shipping `==3.12` against a 3.12.1 venv fails CLOSED, which is
+    # the safe direction for a build gate.
+    if op == "~=" and not (ge(v, want) and v[:len(want) - 1] == want[:len(want) - 1]):
+        raise SystemExit(1)
+print("venv python %d.%d.%d satisfies requires-python %s" % (v[0], v[1], v[2], spec))
+PYFLOOR
+) || floor_rc=$?
+    floor=$(printf '%s\n' "$pyout" | head -n1)
+    case "$floor_rc" in
+        0) printf '%s\n' "$pyout" | tail -n +2 ;;
+        1) echo "basalt python gate failed: venv interpreter below requires-python $floor"; exit 1 ;;
+        2) echo "FATAL basalt python gate: pyproject.toml present, no parsable requires-python floor ($BASALT_TOML carries no [project].requires-python string - a requires-python under a [tool.*] table is not the project floor)"; exit 1 ;;
+        3) echo "FATAL basalt python gate: pyproject.toml present, no parsable requires-python floor ($BASALT_TOML is not readable as TOML by the venv python)"; exit 1 ;;
+        *) echo "FATAL basalt python gate: pyproject.toml present, no parsable requires-python floor (requires-python '$floor' carries a specifier this gate does not implement, and guessing a floor is the false-green this gate exists to prevent)"; exit 1 ;;
+    esac
 else
-    /opt/venv/bin/python -c "import sys; assert sys.version_info[:2] >= (3, 10), 'serve/ needs py>=3.10'"
+    "$BASALT_PY" -c "import sys; assert sys.version_info[:2] >= (3, 10), 'serve/ needs py>=3.10'"
 fi
+# python-floor-gate:end
 EOF
 
 # Unsloth ABI gate (same doctrine as the basalt gate): every NEEDED of the

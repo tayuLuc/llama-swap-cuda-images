@@ -16,6 +16,26 @@ DEST="${2:-}"
 SRC_REPO="${SRC_REPO:-tayuLuc/yet-another-llama.cpp-cuda-fork}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
+# The basalt manifest-form handoff. It is a HANDOFF between the fetch stage and
+# the venv stage of the image, so it lives outside the lane directory: a file
+# inside $DEST/<lane> is copied by the lane's COPY line into the published
+# image, and the lane dir is exactly the tree the image publishes verbatim.
+# /tmp of the fetch stage is copied by ONE explicit COPY line in the Dockerfile
+# and disappears with that stage, so the marker ends up in no published layer.
+# Overridable so the harness can point it at a temp dir.
+HANDOFF_DIR="${HANDOFF_DIR:-/tmp/handoff}"
+
+# manifest-form-writer:begin
+# The single writer of the marker (the lane loop below, both of its branches,
+# is the only caller). scripts/test-abi-gate-collateral.sh extracts this
+# function between the two markers and runs it, so the harness cannot drift
+# from the writer that ships.
+write_basalt_manifest_form() {
+  mkdir -p "$HANDOFF_DIR"
+  printf '%s\n' "$1" > "$HANDOFF_DIR/basalt.manifest-form"
+}
+# manifest-form-writer:end
+
 # name|asset regex|required binaries[|repo][|strip-components][|required files]
 # The forks all ship llama-server. imp is a separate engine and ships
 # imp-server/imp-cli under a differently named asset. basalt ships a whole tree
@@ -32,9 +52,12 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # list cannot say "A or (B and C)" - a lane-specific predicate below accepts
 # either form, fails a tree that carries neither, names both candidates when
 # it does, and hands the CHOSEN form to the venv stage through
-# $DEST/<lane>/.manifest-form (a handoff file THIS script writes - the author's
-# pins are never synthesized; our pins posing as theirs are drift with no
-# owner). The builder's lane gate (builder PR #9) carries the identical
+# $HANDOFF_DIR/basalt.manifest-form - a handoff file THIS script writes OUTSIDE
+# the lane tree, so it reaches the venv stage through one named COPY and lands in
+# no published image (the merged writer put it in $DEST/<lane>, and the runtime
+# stage COPYs that whole tree, marker included). The author's pins are never
+# synthesized; our pins posing as theirs are drift with no owner. The builder's
+# lane gate (builder PR #9) carries the identical
 # predicate - one rule, both sides. The basalt
 # asset pattern is pipe-free (the table field separator is a pipe): a '|' in
 # field 2 splits the row and silently shifts every field right of it. The lane
@@ -171,9 +194,11 @@ while IFS=' ' read -r name tag; do
     # that died on a path.
     echo "-> $lane: no $MODE release, optional lane, shipping image without it"
     mkdir -p "$DEST/$lane"
-    # The basalt venv stage reads .manifest-form from the lane dir and installs
-    # from the manifest it names, so a fully empty lane dir must carry the
-    # lock-form trio (stub pyproject + stub uv.lock + form marker): uv sync
+    # The basalt venv stage reads the form marker from $HANDOFF_DIR (named COPY,
+    # not from this dir) and installs from the manifest it names, so a fully
+    # empty lane dir must carry the
+    # lock-form pair (stub pyproject + stub uv.lock) and the writer below must
+    # still be called: uv sync
     # --locked audits it green and bakes an empty venv (probed on uv 0.5.9, the
     # pinned stage version: rc 0, site-packages empty), and the basalt gate
     # skips on the missing binary. An empty dir with no marker dies in the
@@ -206,7 +231,7 @@ name = "basalt"
 version = "0"
 source = { virtual = "." }
 STUB_LOCK
-      echo lock > "$DEST/$lane/.manifest-form"
+      write_basalt_manifest_form lock
     fi
     continue
   fi
@@ -294,10 +319,10 @@ STUB_LOCK
   # both candidates, fail the lane.
   if [ "$lane" = "basalt" ]; then
     if [ -f "$DEST/$lane/pyproject.toml" ] && [ -f "$DEST/$lane/uv.lock" ]; then
-      echo lock > "$DEST/$lane/.manifest-form"
+      write_basalt_manifest_form lock
       echo "   form: lock (pyproject.toml + uv.lock)"
     elif [ -f "$DEST/$lane/requirements.txt" ]; then
-      echo requirements > "$DEST/$lane/.manifest-form"
+      write_basalt_manifest_form requirements
       echo "   form: requirements (requirements.txt)"
     else
       echo "!! $lane: $tag unpacked with neither pyproject.toml+uv.lock nor requirements.txt - unknown manifest form" >&2
