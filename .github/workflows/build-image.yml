@@ -218,7 +218,7 @@ jobs:
           python3 -V
           shellcheck --version | awk '/^version:/{print "shellcheck " $2}'
 
-      - name: .nv_fatbin section-table walk (9 ELF cases, merged block vs fixed block)
+      - name: .nv_fatbin gate (12 ELF cases, two merged blocks vs the fixed block)
         run: sh scripts/test-fatbin-gate.sh
 
       - name: collateral gates (cuBLAS path split, requires-python floor, manifest-form handoff)
