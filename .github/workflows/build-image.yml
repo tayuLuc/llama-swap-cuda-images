@@ -111,6 +111,7 @@ jobs:
           # The lane list comes from the fetcher's own table (--print-lanes): a
           # repo rename edits BACKENDS once, fingerprint and download cannot drift.
           LANES=$(bash scripts/fetch-binaries.sh --print-lanes | tr '\n' ' ')
+          # shellcheck disable=SC2086
           bash scripts/select-releases.sh "$MODE" $LANES \
             | awk '{ printf "%s: %s\n", $1, ($2 == "" ? "MISSING" : $2) }' | tee tags.txt
           {
@@ -181,6 +182,7 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag "$TAG"
           git push origin "$TAG"
+          # shellcheck disable=SC2046
           gh release create "$TAG" \
             --repo "${{ github.repository }}" \
             --title "llama-swap image $TAG" \
@@ -217,6 +219,19 @@ jobs:
           ls -l /bin/sh
           python3 -V
           shellcheck --version | awk '/^version:/{print "shellcheck " $2}'
+
+      - name: actionlint over every workflow (shellcheck integration)
+        run: |
+          shellcheck --version | awk '/^version:/{print "enforced shellcheck " $2}'
+          ALD="$RUNNER_TEMP/actionlint-1.7.12"
+          mkdir -p "$ALD"
+          curl -fsSL -o "$ALD/actionlint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSL -o "$ALD/checksums.txt" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_checksums.txt
+          awk -v f="$ALD/actionlint.tar.gz" 'index($0,"actionlint_1.7.12_linux_amd64.tar.gz")>0{print $1"  "f}' "$ALD/checksums.txt" > "$ALD/one.sum"
+          sha256sum -c "$ALD/one.sum"
+          tar -xzf "$ALD/actionlint.tar.gz" -C "$ALD" actionlint
+          "$ALD/actionlint" --version
+          "$ALD/actionlint" -no-color .github/workflows/*.yml
 
       # No case count in this name: the corpus grows with every branch of the gate,
       # and a typed number here goes stale the way a typed number in a RESULT line
