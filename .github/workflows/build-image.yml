@@ -218,7 +218,10 @@ jobs:
           python3 -V
           shellcheck --version | awk '/^version:/{print "shellcheck " $2}'
 
-      - name: .nv_fatbin section-table walk (9 ELF cases, merged block vs fixed block)
+      # No case count in this name: the corpus grows with every branch of the gate,
+      # and a typed number here goes stale the way a typed number in a RESULT line
+      # does. The harness prints the measured OBJECTS_CHECKED on every run.
+      - name: .nv_fatbin gate (merged blocks vs the fixed block; harness prints OBJECTS_CHECKED)
         run: sh scripts/test-fatbin-gate.sh
 
       - name: collateral gates (cuBLAS path split, requires-python floor, manifest-form handoff)

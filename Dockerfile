@@ -458,31 +458,70 @@ for B in basalt basalt-vision; do
                 echo "FATAL basalt fatbin gate: $B .nv_fatbin (index $i, sh_size=$sh_size) at sh_offset=$sh_off yields '$head16' - fewer than 4 readable bytes, device code cannot be proven, refusing"
                 exit 1
             fi
-            # The content witness, PRINTED not asserted: the section's first 16
-            # bytes in hex ride in the OK line, so every build of this image
-            # records what the section actually starts with, and the day the
-            # content check is worth asserting the number is already on record.
-            # Why not asserted here, in this PR: the constant family is
-            # documented - CUDA's include/fatbinary.h:61 `#define FATBIN_MAGIC
-            # 0xBA55ED50` (struct fatBinaryHeader { u32 magic; u16 version;
-            # u16 headerSize; u64 fatSize; }, the container header; mirrored by
-            # Mesa src/nouveau/cubin/nv_fatbin_defs.h:12
-            # `#define NV_FATBIN_HEADER_MAGIC 0xBA55ED50`), and the host-side
-            # section begins with the __fatBinC_Wrapper_t whose magic is
-            # 0x466243B1 (lupine lupine_fatbin.h:6-15,46) with its `data`
-            # pointer aimed at that container - but WHICH of the two sits at
-            # sh_offset is a placement claim this build has not measured: the
-            # node probe that would have read it off the shipping binary was
-            # refused. Asserting an unmeasured constant is how a gate starts
-            # lying, so the gate prints, the CI log measures, and the assert
-            # lands in the follow-up on the value this line prints.
-            # KNOWN BOUNDARY, stated as a measurement: a .nv_fatbin section
-            # with a real name, SHT_PROGBITS and a real sh_size whose BYTES are
-            # junk passes this gate (fixture 03_fatbin_garbage: 80 bytes of
-            # "NOTAFATBIN", rc 0). Name + type + size is a section-existence
-            # proof, not a content proof; the first16 field is what makes the
-            # junk visible in the log instead of invisible in the image.
-            echo "basalt fatbin gate ok: $B .nv_fatbin section index $i sh_type=$sh_type sh_size=$sh_size sh_offset=$sh_off first16=$head16"
+            # Content assert. The constant is not a guess: PR #24 shipped this
+            # gate as PRINT-only and let the CI log read the bytes off the
+            # shipping binaries, and four samples across BOTH lanes agree -
+            # run 49183073252 (build-image (stable), basalt v0.7.3):
+            #   basalt         sh_size=191554912 sh_offset=20188136 first16=50ed55ba01001000684b010000000000
+            #   basalt-vision  sh_size=531688    sh_offset=747048   first16=50ed55ba01001000b018000000000000
+            # run 49183872022 (build-image (nightly), basalt-nightly-2f0ccd71e7a3):
+            #   basalt         sh_size=212908288 sh_offset=24474312 first16=50ed55ba01001000184d010000000000
+            #   basalt-vision  sh_size=542928    sh_offset=1435704  first16=50ed55ba01001000a018000000000000
+            # Bytes 0-3 = 50 ed 55 ba = 0xBA55ED50, the file-side container
+            # header: CUDA include/fatbinary.h:61 `#define FATBIN_MAGIC
+            # 0xBA55ED50` with struct fatBinaryHeader { u32 magic; u16 version;
+            # u16 headerSize; u64 fatSize; } at :78-84, mirrored by Mesa
+            # src/nouveau/cubin/nv_fatbin_defs.h:12. It is NOT the host-side
+            # __fatBinC_Wrapper_t (magic 0x466243B1, lupine lupine_fatbin.h:6-15,46)
+            # - the linked .so stores the container, not the wrapper; fixture
+            # 11_wrapper_form_payload is that wrapper shape and this gate refuses
+            # it, which is what proves the assert is live and not a tautology.
+            # The words asserted are exactly the four samples support: magic,
+            # version=1, headerSize=16, and a section big enough to hold the
+            # 16-byte header. fatSize is READ and PRINTED, never compared to
+            # sh_size: the section is a CHAIN of fatbin records, the first
+            # record's fatSize is a fraction of the section (stable basalt
+            # 0x14b68 = 84840 inside sh_size = 191554912). Walking the whole
+            # chain is the boundary this gate does NOT take: it would mean a
+            # second fatbinary parser in POSIX sh with no second implementation
+            # to cross-check, and it buys no evidence the OK line does not
+            # already print. HONEST CONSTRAINT: this is a regression fence
+            # around what nvcc 13.x emits for THIS image - measured on our four
+            # shipping samples - not a claim about the fatbinary format beyond
+            # the two headers cited above.
+            if [ "$sh_size" -lt 16 ]; then
+                echo "FATAL basalt fatbin gate: $B .nv_fatbin (index $i) sh_size=$sh_size is shorter than the 16-byte fatBinaryHeader (u32 magic + u16 version + u16 headerSize + u64 fatSize, CUDA include/fatbinary.h:78-84) read at sh_offset=$sh_off - observed first16=$head16, refusing"
+                exit 1
+            fi
+            fb_magic=$(od -An -j"$sh_off" -N4 -tx1 "$BIN" 2>/dev/null | tr -d ' \n')
+            fb_ver=$(od -An -j$((sh_off + 4)) -N2 --endian=little -tu2 "$BIN" 2>/dev/null | tr -d ' \n')
+            fb_hsz=$(od -An -j$((sh_off + 6)) -N2 --endian=little -tu2 "$BIN" 2>/dev/null | tr -d ' \n')
+            fb_fsize=$(od -An -j$((sh_off + 8)) -N8 --endian=little -tu8 "$BIN" 2>/dev/null | tr -d ' \n')
+            fb_words="magic_bytes=$fb_magic version=$fb_ver headerSize=$fb_hsz fatSize=$fb_fsize sh_size=$sh_size sh_offset=$sh_off first16=$head16"
+            case "$fb_magic" in
+                ''|*[!0-9a-f]*)
+                    echo "FATAL basalt fatbin gate: $B .nv_fatbin (index $i) fatBinaryHeader unreadable (read: $fb_words) - od returned a non-hex/decimal word, device code cannot be proven, refusing"
+                    exit 1
+                    ;;
+            esac
+            case "$fb_ver$fb_hsz$fb_fsize" in
+                ''|*[!0-9]*)
+                    echo "FATAL basalt fatbin gate: $B .nv_fatbin (index $i) fatBinaryHeader unreadable (read: $fb_words) - od returned a non-numeric word, device code cannot be proven, refusing"
+                    exit 1
+                    ;;
+            esac
+            if [ "$fb_magic" != "50ed55ba" ]; then
+                echo "FATAL basalt fatbin gate: $B .nv_fatbin (index $i) does not start with the fatBinaryHeader magic: bytes 0-3 = $fb_magic, expected 50ed55ba (0xBA55ED50 little-endian, CUDA include/fatbinary.h:61) (read: $fb_words) - the section is named and sized and its content is not a CUDA fatbin container, refusing"
+                exit 1
+            fi
+            if [ "$fb_ver" != "1" ] || [ "$fb_hsz" != "16" ]; then
+                echo "FATAL basalt fatbin gate: $B .nv_fatbin (index $i) magic is right but the header is not: version=$fb_ver headerSize=$fb_hsz, expected version=1 headerSize=16 (struct fatBinaryHeader, CUDA include/fatbinary.h:78-84; measured version=1 headerSize=16 on all four shipping samples) (read: $fb_words) - refusing"
+                exit 1
+            fi
+            # The content witness stays printed, and now it prints what it
+            # asserted: a build that ever sees a different record shape has the
+            # numbers on record in the same line, next to the section fields.
+            echo "basalt fatbin gate ok: $B .nv_fatbin section index $i sh_type=$sh_type sh_size=$sh_size sh_offset=$sh_off first16=$head16 fatBinaryHeader magic=0x$fb_magic version=$fb_ver headerSize=$fb_hsz fatSize=$fb_fsize (first record of the chain)"
             found=1
             break
         fi

@@ -1,0 +1,3 @@
+# Python bytecode left by the scripts/*.py tooling (the fixtures generator)
+__pycache__/
+*.pyc
