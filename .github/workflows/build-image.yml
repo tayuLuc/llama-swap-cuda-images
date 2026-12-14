@@ -189,3 +189,40 @@ jobs:
           ${{ steps.tags.outputs.packed }}
           Image: ${{ env.IMAGE }}:$TAG" \
             $( [ "$MODE" = "nightly" ] && echo "--prerelease" )
+
+  # The gates that live in the Dockerfile heredocs, run against fixture files on
+  # a runner with no docker and no GPU: python3, coreutils `od` (the section walk
+  # reads ELF words with it - it is the same reader the gate uses), and dash (the
+  # base image's /bin/sh, which is what the heredoc runs under). Each harness
+  # extracts the block AS IT SHIPS from the Dockerfile by its sentinels - never a
+  # pasted copy, a gate that tests a copy of itself proves nothing - runs it over
+  # a fixture matrix, prints the rc table and exits non-zero on any row that
+  # disagrees. fetch-depth: 0 because the red-baseline column re-runs the blocks
+  # exactly as merged in eadda37fec28 (PR #23), so a future edit that reintroduces
+  # a false green shows up as a row flipping, not as a passing test.
+  gate-harnesses:
+    runs-on: ubuntu-latest
+    name: gate harnesses (no docker)
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Tooling the harnesses measure with
+        run: |
+          od --version | head -1
+          ls -l /bin/sh
+          python3 -V
+          shellcheck --version | awk '/^version:/{print "shellcheck " $2}'
+
+      - name: .nv_fatbin section-table walk (9 ELF cases, merged block vs fixed block)
+        run: sh scripts/test-fatbin-gate.sh
+
+      - name: collateral gates (cuBLAS path split, requires-python floor, manifest-form handoff)
+        run: sh scripts/test-abi-gate-collateral.sh
+
+      - name: shellcheck every shipped gate block and every harness
+        run: sh scripts/shellcheck-gates.sh
