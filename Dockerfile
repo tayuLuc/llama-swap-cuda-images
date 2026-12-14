@@ -82,6 +82,12 @@ COPY --from=fetcher /tmp/out/basalt /opt/llama/basalt
 # the image. A named COPY of a file the fetch stage did not write fails the
 # build here with docker naming the path - that is the fail-closed direction,
 # the reader's own FATAL below stays for a marker that exists and is garbage.
+# The source exists on every basalt path that reaches this stage - the writer is
+# called on all three of them: the empty-tag optional-lane stub
+# (scripts/fetch-binaries.sh:234), the lock form (:322), the requirements form
+# (:325). A tree with neither manifest form fails the FETCH stage before any COPY
+# (:327-330), and a lane deleted from the table altogether dies right here with
+# docker naming the path: loud, named, and it cannot print a green build.
 COPY --from=fetcher /tmp/handoff/basalt.manifest-form /tmp/handoff/basalt.manifest-form
 # Quoted heredoc: zero escaping, and the builder does NOT expand $vars - the
 # shell sees them all. ARG PYTHON_VERSION arrives as env; runtime vars

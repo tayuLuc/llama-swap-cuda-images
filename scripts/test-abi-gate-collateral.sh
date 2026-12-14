@@ -362,6 +362,17 @@ printf '  %-26s rc=%s (want 1)  FATAL prints the missing value: %s\n' "C6_reader
 expect_rc "C6 reader missing" "$rc_missing" 1
 log_has "C6 reader missing" "$WORK/reader.log" "expected lock|requirements, got 'missing'"
 COUNT_C=$((COUNT_C + 1))
+
+# C7: the writer's call-site count. The runtime stage COPYs the marker BY NAME,
+# and a named COPY whose source is absent fails the build - so every basalt path
+# that reaches that stage must call the writer. Three today: the empty-tag
+# optional-lane stub, the lock form, the requirements form (fetch-binaries.sh
+# 234, 322, 325). A lane added without a call dies in CI with docker naming the
+# path; this object names it here, in seconds, with the count.
+sites=$(awk '/^[[:space:]]*write_basalt_manifest_form (lock|requirements)[[:space:]]*$/ {n++} END {print n+0}' "$FETCHER")
+printf '  %-26s writer call sites in the shipping script: %s (want 3)\n' "C7_writer_sites" "$sites"
+[ "$sites" = 3 ] || fail "C7 writer call sites: $sites, want 3 (stub + lock + requirements) - a basalt path without a writer call breaks the named COPY"
+COUNT_C=$((COUNT_C + 1))
 note "  C: OBJECTS_CHECKED=$COUNT_C"
 
 # ---------------------------------------------------------------- verdict
