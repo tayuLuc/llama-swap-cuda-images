@@ -219,7 +219,6 @@ jobs:
           ls -l /bin/sh
           python3 -V
           shellcheck --version | awk '/^version:/{print "shellcheck " $2}'
-          echo ${GITHUB_RUN_ID}
 
       - name: actionlint over every workflow (shellcheck integration)
         run: |
